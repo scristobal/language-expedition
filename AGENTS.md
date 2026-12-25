@@ -1,3 +1,5 @@
+<!-- methodology source="scristobal/north-star" reviewed="r2" name="True North" -->
+
 # Language Expedition
 
 A page to try out programming languages without installing them. The compiler and the program run inside the browser tab.
@@ -14,7 +16,18 @@ These directives take precedence over other project guidance. Keep procedures in
 
 ## Approved North Star guidelines
 
-No guidelines have been approved yet.
+1. **Nothing to install.** A browser tab is enough. This rules out accounts and extensions.
+2. **Programs run on the visitor's computer.** Their code isn't sent anywhere. This rules out a server, even to speed up slow languages like Scala.
+3. **Real compilers.** Each language runs its own tools, even if that means a bigger download and a longer wait. This rules out lighter imitations.
+4. **Everything shown was really run.** Outputs, errors and waiting times are measured. This rules out examples written by hand.
+5. **The program and its output come first.** The page stays calm around them. This rules out mascots, stories and decoration.
+6. **The same small programs in every language.** That's what makes them easy to compare. This rules out showpieces that only one language has.
+
+### Non-goals
+
+- A full editor with packages and several files.
+- Saving work on a server.
+- Being part of the exotic types guide.
 
 ## Development
 
