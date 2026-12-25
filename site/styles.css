@@ -1,0 +1,124 @@
+@font-face { font-family: "Atkinson"; src: url(fonts/text.woff2) format("woff2"); font-weight: 200 800; font-display: swap; }
+@font-face { font-family: "Atkinson Code"; src: url(fonts/code.woff2) format("woff2"); font-weight: 200 800; font-display: swap; }
+/* Arrows and mathematical symbols, widened to fit the grid of the letters. */
+@font-face { font-family: "Symbols"; src: url(fonts/symbols.woff2) format("woff2"); size-adjust: 105.33%; font-display: swap;
+  unicode-range: U+0370-03FF, U+2070-209C, U+2100-214F, U+2190-21FF, U+2200-23FF, U+2500-257F, U+25A0-25FF, U+27C0-27FF, U+2980-2AFF, U+1D7D8-1D7E1; }
+
+:root {
+  color-scheme: light dark;
+  --page: light-dark(#f2f3f4, #17181a);
+  --sheet: light-dark(#ffffff, #1f2123);
+  --tray: light-dark(#fafafb, #1b1c1e);
+  --line: light-dark(#d9dcdf, #34373b);
+  --ink: light-dark(#1f2226, #e6e7e9);
+  --soft: light-dark(#5b6168, #a2a8af);
+  --lamp: light-dark(#8a5a00, #e3b45f);      /* the one accent */
+  --on-lamp: light-dark(#ffffff, #1b1405);
+  --text: light-dark(#24685c, #8fcabb);      /* strings and numbers in programs */
+  --wrong: light-dark(#a3301f, #f09b8a);
+  --marked: light-dark(#fbeae6, #3a2420);
+  --body: "Atkinson", system-ui, sans-serif;
+  --code: "Atkinson Code", "Symbols", ui-monospace, monospace;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0 auto; max-width: 1440px; padding: 28px 32px 48px;
+  display: grid; grid-template-columns: 184px minmax(0, 1fr); column-gap: 40px; align-items: start;
+  background: var(--page); color: var(--ink); font: 400 17px/1.5 var(--body);
+}
+h1, h2, h3, p, pre { margin: 0; }
+a { color: inherit; text-underline-offset: .2em; text-decoration-thickness: 1px; }
+a:hover { text-decoration-thickness: 2px; }
+code { font-family: var(--code); font-size: .94em; }
+.hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+:focus-visible { outline: 2px solid var(--lamp); outline-offset: 2px; border-radius: 3px; }
+
+header { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; align-items: baseline; margin-bottom: 32px; }
+.mark { font-weight: 700; font-size: 20px; }
+.mark a { text-decoration: none; }
+h1 { font-size: 20px; line-height: 1.3; font-weight: 600; }
+header div p { color: var(--soft); }
+
+/* The list of languages */
+nav h2 { font-size: 14px; line-height: 20px; font-weight: 400; color: var(--soft); margin: 18px 0 4px; }
+nav h2:first-child { margin-top: 0; }
+nav ul { list-style: none; margin: 0 0 0 -10px; padding: 0; }
+nav a { display: flex; align-items: center; justify-content: space-between; padding: 2px 10px; border-radius: 5px; text-decoration: none; line-height: 25px; }
+nav a:hover { background: color-mix(in srgb, var(--ink) 6%, transparent); }
+nav a[aria-current] { background: color-mix(in srgb, var(--ink) 10%, transparent); font-weight: 600; }
+nav .loaded { width: 6px; height: 6px; border-radius: 50%; background: var(--soft); }
+.pick { display: none; }
+
+/* The language and its programs */
+main { min-width: 0; }
+.about h2 { font-size: 34px; line-height: 1.15; font-weight: 700; letter-spacing: -.01em; }
+.about p { color: var(--soft); max-width: 60ch; margin-top: 4px; text-wrap: pretty; }
+#examples { display: flex; flex-wrap: wrap; gap: 4px 24px; margin: 22px 0 10px; min-height: 32px; }
+#examples button { font: inherit; color: var(--soft); background: none; border: 0; border-bottom: 2px solid transparent; padding: 2px 0; cursor: pointer; }
+#examples button:hover { color: var(--ink); }
+#examples button[aria-pressed="true"] { color: var(--ink); border-color: var(--ink); }
+
+.bench { display: grid; grid-template-columns: minmax(0, 11fr) minmax(0, 9fr); min-height: 400px; background: var(--sheet); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.bench pre, .bench textarea { font: 400 15px/24px var(--code); font-variant-ligatures: none; tab-size: 4; white-space: pre; }
+.editor:focus-within { box-shadow: inset 0 0 0 2px var(--lamp); border-radius: 7px 0 0 7px; }
+.scroll { height: 100%; overflow: auto; display: grid; grid-template-columns: auto minmax(0, 1fr); padding: 16px 0; margin: 2px; }
+#lines { position: sticky; left: 0; z-index: 1; min-width: 44px; padding: 0 14px 0 10px; text-align: right; color: var(--soft); background: var(--sheet); user-select: none; }
+#lines .at { color: var(--wrong); font-weight: 700; }
+.code { position: relative; display: grid; }
+.code > * { grid-area: 1 / 1; padding: 0 20px 0 0; min-width: 100%; }
+#paint { width: max-content; min-height: 100%; }
+#paint .at { display: inline-block; min-width: 100%; background: var(--marked); }
+#paint .c { color: var(--soft); }
+#paint .s { color: var(--text); }
+#paint b { font-weight: 700; }
+textarea { width: 100%; height: 100%; margin: 0; border: 0; resize: none; overflow: hidden; background: none; color: transparent; caret-color: var(--ink); outline: 0; }
+textarea::selection { background: color-mix(in srgb, var(--lamp) 28%, transparent); }
+
+.output { display: flex; flex-direction: column; min-width: 0; background: var(--tray); border-left: 1px solid var(--line); }
+#state { padding: 18px 22px 0; font-size: 15px; line-height: 24px; color: var(--soft); font-variant-numeric: tabular-nums; }
+#state.bad { color: var(--wrong); }
+#prints { flex: 1 1 0; min-height: 120px; overflow: auto; padding: 8px 20px 16px; margin: 2px; }
+.stale #prints { opacity: .5; }
+
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px; }
+.actions button, #idea button { font: 400 16px/22px var(--body); color: var(--ink); background: none; border: 1px solid var(--line); border-radius: 6px; padding: 8px 14px; cursor: pointer; }
+.actions button:hover, #idea button:hover { border-color: var(--soft); }
+.actions .run { min-width: 104px; font-weight: 700; color: var(--on-lamp); background: var(--lamp); border-color: var(--lamp); }
+.actions .run:hover { background: color-mix(in srgb, var(--lamp) 88%, var(--ink)); }
+.actions .run.stop { color: var(--ink); background: var(--sheet); border-color: var(--ink); }
+.actions .run:disabled { color: var(--soft); background: none; border-color: var(--line); cursor: default; }
+#cost { color: var(--soft); font-size: 15px; margin-left: 6px; }
+
+#idea { margin-top: 26px; max-width: 76ch; text-wrap: pretty; }
+#idea code { background: var(--sheet); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; white-space: pre-wrap; }
+#idea button { padding: 3px 10px; margin-left: 6px; font-size: 15px; white-space: nowrap; }
+#learn { margin-top: 10px; color: var(--soft); }
+#learn a { color: var(--ink); }
+
+.how { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 36px; margin-top: 64px; padding-top: 24px; border-top: 1px solid var(--line); font-size: 16px; }
+.how h2 { grid-column: 1 / -1; font-size: 20px; line-height: 1.3; font-weight: 600; }
+.how h3 { font-size: 16px; font-weight: 600; }
+.how p, footer { color: var(--soft); text-wrap: pretty; }
+footer { margin-top: 32px; font-size: 15px; max-width: 80ch; }
+
+@media (max-width: 1080px) {
+  .bench { grid-template-columns: minmax(0, 1fr); min-height: 0; }
+  .editor { min-height: 200px; }
+  .editor:focus-within { border-radius: 7px 7px 0 0; }
+  .output { border-left: 0; border-top: 1px solid var(--line); }
+  #prints { flex: none; max-height: 420px; }
+  .how { grid-template-columns: minmax(0, 1fr); gap: 18px; margin-top: 48px; }
+}
+@media (max-width: 760px) {
+  body { display: block; padding: 18px 16px 32px; }
+  header { display: block; margin-bottom: 20px; }
+  .mark { margin-bottom: 10px; }
+  nav { display: none; }
+  .pick { display: block; font-size: 15px; color: var(--soft); margin-bottom: 18px; }
+  .pick select { display: block; width: 100%; margin-top: 4px; font: 400 17px/24px var(--body); color: var(--ink); background: var(--sheet); border: 1px solid var(--line); border-radius: 6px; padding: 9px 10px; }
+  .about h2 { font-size: 30px; }
+  .actions .run { flex: 1 0 100%; padding: 11px; }
+  #cost { flex: 1 0 100%; margin: 0; }
+  #idea button { display: block; margin: 10px 0 0; padding: 8px 14px; }
+}

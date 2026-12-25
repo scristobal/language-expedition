@@ -1,0 +1,34 @@
+#!/bin/sh
+# PID 1 of the machine in the page. Waits on the serial port for a program,
+# compiles it, and answers with the exit code and what the compiler said.
+export PATH=/bin HOME=/tmp LANG=C.UTF-8 LC_ALL=C.UTF-8 NO_COLOR=1 TERM=dumb
+mount -t proc proc /proc
+mount -t sysfs sys /sys 2>/dev/null
+mount -t tmpfs tmp /tmp
+stty -F /dev/ttyS0 raw -echo 2>/dev/null
+exec < /dev/ttyS0 > /dev/ttyS0 2>&1
+echo READY
+mkdir /tmp/job; cd /tmp/job
+while read -r tool file code; do
+  # The same requests as in nix/qemu/init.
+  case "$tool" in
+    stop) continue ;;
+    go:*)
+      tool=${tool#go:}
+      echo "$code" | base64 -d > /tmp/new
+      cmp -s /tmp/new "$file" || { rm -rf /tmp/job; mkdir /tmp/job; cd /tmp/job; cp /tmp/new "$file"; }
+      if "/build-$tool" "$file" > /tmp/log 2>&1; then
+        echo RUN
+        relay "/go-$tool" "$file"
+      else
+        echo "DONE 1 build $(head -c 60000 /tmp/log | base64 | tr -d '\n')"
+      fi
+      continue ;;
+  esac
+  rm -rf /tmp/job; mkdir /tmp/job; cd /tmp/job
+  echo "$code" | base64 -d > "$file"
+  "/compile-$tool" "$file" > /tmp/log 2>&1
+  ok=$?
+  # Messages shouldn't mention the folder. 60 kB of them is plenty.
+  echo "DONE $ok $(sed 's|/tmp/job/||g' /tmp/log | head -c 60000 | base64 | tr -d '\n')"
+done

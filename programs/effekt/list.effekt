@@ -1,0 +1,13 @@
+record Item(name: String, price: Int)
+
+def main() = {
+  val items = [Item("bread", 3), Item("milk", 2), Item("apples", 4)]
+  var total = 0
+
+  items.foreach { item =>
+    println(item.name ++ ": " ++ item.price.show)
+    total = total + item.price
+  }
+
+  println("Total: " ++ total.show)
+}

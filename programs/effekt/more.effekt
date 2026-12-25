@@ -1,0 +1,15 @@
+effect ask(question: String): String
+
+// This function can ask, but it doesn't know who answers.
+def order(): String / ask = {
+  val drink = do ask("drink")
+  val snack = do ask("snack")
+  "One " ++ drink ++ " and one " ++ snack
+}
+
+def main() =
+  try {
+    println(order())
+  } with ask { question =>
+    resume(if (question == "drink") "tea" else "cake")
+  }

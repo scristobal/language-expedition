@@ -1,0 +1,2292 @@
+Makes the WebAssembly code generator faster. In Node, Dafny's example went from 41
+to 13 seconds the first time, and from 51 to 8 seconds after that:
+
+- Hot blocks share a module, 128 at a time, instead of having one each. That is
+  so much cheaper that a block counts as hot after 64 runs, not 1500, and there
+  is no limit of 12000 compiled blocks. For this, helpers have fixed numbers.
+- Blocks are first translated for the interpreter only, and again with Wasm code
+  once they are hot. Most never are, and their Wasm code filled the buffer.
+- Blocks jump to each other with tail calls instead of returning to QEMU.
+- Registers are local variables. They are saved only when Asyncify pauses.
+- The interpreter calls helpers with few arguments directly, not through libffi
+  and JavaScript, and accesses guest memory directly if the address is in the TLB.
+- No fences for the memory order of x86. Guest drivers that share memory with a
+  device have to use real ones, see kernel.nix.
+- The x86 decoder is not inlined next to its setjmp, which would send each of its
+  calls through JavaScript.
+
+Only for one thread that runs guest code (-accel tcg,thread=single or -smp 1).
+---
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -898,6 +898,16 @@
+     }
+ 
+     *last_tb = NULL;
++#ifdef EMSCRIPTEN
++    if (tcg_wasm_hot) {
++        /*
++         * The Wasm backend didn't run this block because it is worth compiling.
++         * The next lookup doesn't find it, and translates it again for that.
++         */
++        tb_phys_invalidate(tb, -1);
++        return;
++    }
++#endif
+     if (cpu_loop_exit_requested(cpu)) {
+         /* Something asked us to stop executing chained TBs; just
+          * continue round the main loop. Whatever requested the exit
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -896,6 +896,12 @@
+ {
+     CPUState *cpu;
+ 
++#ifdef EMSCRIPTEN
++    if (tcg_wasm_hot) {
++        /* This happens a lot. Lookups ignore the block, as it has CF_INVALID. */
++        return;
++    }
++#endif
+     if (tb_cflags(tb) & CF_PCREL) {
+         /* A TB may be at any virtual address */
+         CPU_FOREACH(cpu) {
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -979,4 +979,9 @@
+ /* tcg_dump_stats: Append TCG statistics to @buf */
+ void tcg_dump_stats(GString *buf);
+ 
++#ifdef EMSCRIPTEN
++/* The next block that is translated is hot, so it gets Wasm code */
++extern __thread bool tcg_wasm_hot;
++#endif
++
+ #endif /* TCG_H */
+--- a/target/i386/tcg/decode-new.c.inc
++++ b/target/i386/tcg/decode-new.c.inc
+@@ -2772,7 +2772,8 @@
+  * Convert one instruction. s->base.is_jmp is set if the translation must
+  * be stopped.
+  */
+-static void disas_insn(DisasContext *s, CPUState *cpu)
++/* Not inlined: calls next to a setjmp are slow in WebAssembly */
++static G_NO_INLINE void disas_insn(DisasContext *s, CPUState *cpu)
+ {
+     CPUX86State *env = cpu_env(cpu);
+     X86DecodedInsn decode;
+--- a/tcg/wasm64.c
++++ b/tcg/wasm64.c
+@@ -22,12 +22,22 @@
+ #include "tcg/tcg.h"
+ #include "tcg/tcg-ldst.h"
+ #include "tcg/helper-info.h"
++#include "cpu.h"
++#include "exec/target_page.h"
++#include "exec/tlb-common.h"
++#include "../accel/tcg/tb-context.h"
++#include "qemu/bswap.h"
+ #include <ffi.h>
+ #include <emscripten.h>
+ #include "wasm64.h"
+ 
+-/* TBs executed more than this value will be compiled to wasm */
+-#define INSTANTIATE_NUM 1500
++/*
++ * Blocks that ran this often in the interpreter are worth compiling. After that
++ * they wait until there are enough of them for a module, but not longer than
++ * another so many runs of one of them.
++ */
++#define HOT_NUM 64
++#define BATCH_NUM 128
+ 
+ #define EM_JS_PRE(ret, name, args, body...) EM_JS(ret, name, args, body)
+ 
+@@ -39,34 +49,66 @@
+ #define ENC_WASM_TABLE_IDX(i) i
+ #endif
+ 
+-EM_JS_PRE(void*, instantiate_wasm, (void *wasm_begin,
+-                                    int wasm_size,
+-                                    void *import_vec_begin,
+-                                    int import_vec_size),
++EM_JS_PRE(int, init_wasm_js, (int func_offset),
+ {
+-    const memory_v = new DataView(HEAP8.buffer);
+-    const wasm = HEAP8.subarray(DEC_PTR(wasm_begin),
+-                                DEC_PTR(wasm_begin) + wasm_size);
+-    var helper = {};
+-    helper.u = () => {
+-        return (Asyncify.state != Asyncify.State.Unwinding) ? 1 : 0;
+-    };
+-    for (var i = 0; i < import_vec_size / 8; i++) {
+-        const idx = memory_v.getBigInt64(
+-            DEC_PTR(import_vec_begin) + i * 8, true);
+-        helper[i] = wasmTable.get(ENC_WASM_TABLE_IDX(idx));
+-    }
+-    const mod = new WebAssembly.Module(new Uint8Array(wasm));
+-    const inst = new WebAssembly.Instance(mod, {
+-            "env" : {
+-                "memory" : wasmMemory,
+-            },
+-            "helper" : helper,
++    const state = wasmExports.asyncify_get_state;
++    /* Asyncify wraps the exports in JavaScript. Blocks can do without. */
++    let direct = state;
++    for (const [original, wrapper] of Asyncify.funcWrappers ?? []) {
++        if (wrapper === state) {
++            direct = original;
++        }
++    }
++    Module.__wasm_tb = { helper: { u: direct }, count: 0 };
++
++    /* (ctx) => ctx.func(ctx), as a tail call */
++    const enter = new WebAssembly.Module(new Uint8Array([
++        0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
++        1, 6, 1, 0x60, 1, 0x7e, 1, 0x7e,
++        2, 28, 2,
++        3, 0x65, 0x6e, 0x76, 6, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79,
++        2, 3, 0, 0x80, 0x80, 4,
++        3, 0x65, 0x6e, 0x76, 1, 0x74, 1, 0x70, 0, 0,
++        3, 2, 1, 0,
++        7, 5, 1, 1, 0x65, 0, 0,
++        10, 16, 1, 14, 0,
++        0x20, 0, 0x20, 0, 0xa7, 0x29, 0, func_offset, 0xa7, 0x13, 0, 0,
++        0x0b,
++    ]));
++    const inst = new WebAssembly.Instance(enter, {
++        "env" : { "memory" : wasmMemory, "t" : wasmTable },
+     });
++    const at = wasmTable.grow(ENC_WASM_TABLE_IDX(1));
++    wasmTable.set(at, inst.exports.e);
++    return Number(at);
++});
+ 
+-    Module.__wasm_tb.inst_gc_registry.register(inst, "tbinstance");
++/* The first of `n` table entries for functions, without anything in them. */
++EM_JS_PRE(int, grow_table, (int n),
++{
++    return Number(wasmTable.grow(ENC_WASM_TABLE_IDX(n)));
++});
+ 
+-    return ENC_PTR(addFunction(inst.exports.start, 'ii'));
++/*
++ * Instantiates a module that puts its functions into the table by itself.
++ * `helpers` are all helper functions so far.
++ */
++EM_JS_PRE(void, instantiate_wasm, (void *wasm, int wasm_size,
++                                   void *helpers, int size, int n),
++{
++    const all = Module.__wasm_tb;
++    const memory_v = new DataView(HEAP8.buffer);
++    for (; all.count < n; all.count++) {
++        const idx = memory_v.getBigInt64(DEC_PTR(helpers) + all.count * size,
++                                         true);
++        all.helper[all.count] = wasmTable.get(ENC_WASM_TABLE_IDX(idx));
++    }
++    const begin = DEC_PTR(wasm);
++    new WebAssembly.Instance(
++        new WebAssembly.Module(HEAPU8.slice(begin, begin + wasm_size)), {
++            "env" : { "memory" : wasmMemory, "table" : wasmTable },
++            "helper" : all.helper,
++    });
+ });
+ 
+ __thread uintptr_t tci_tb_ptr;
+@@ -243,11 +285,55 @@
+     return result;
+ }
+ 
++/*
++ * The host address of a guest access that hits the TLB, stays in its page and
++ * needs nothing special. Otherwise NULL.
++ */
++static inline void *tci_tlb_hit(CPUArchState *env, uint64_t taddr,
++                                MemOpIdx oi, bool store)
++{
++    MemOp mop = get_memop(oi);
++    unsigned last = (1u << (mop & MO_SIZE)) - 1;
++    const CPUTLBDescFast *fast;
++    const CPUTLBEntry *entry;
++
++    if (mop & (MO_BSWAP | MO_AMASK)) {
++        return NULL;
++    }
++    fast = &env_cpu(env)->neg.tlb.f[get_mmuidx(oi)];
++    entry = (void *)fast->table + ((taddr >> (TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS)) & fast->mask);
++    if ((store ? entry->addr_write : entry->addr_read) !=
++        ((taddr + last) & TARGET_PAGE_MASK)) {
++        return NULL;
++    }
++    return (void *)(uintptr_t)(entry->addend + taddr);
++}
++
+ static uint64_t tci_qemu_ld(CPUArchState *env, uint64_t taddr,
+                             MemOpIdx oi, const void *tb_ptr)
+ {
+     MemOp mop = get_memop(oi);
+     uintptr_t ra = (uintptr_t)tb_ptr;
++    void *host = tci_tlb_hit(env, taddr, oi, false);
++
++    if (host) {
++        switch (mop & MO_SSIZE) {
++        case MO_UB:
++            return ldub_p(host);
++        case MO_SB:
++            return ldsb_p(host);
++        case MO_UW:
++            return lduw_le_p(host);
++        case MO_SW:
++            return ldsw_le_p(host);
++        case MO_UL:
++            return (uint32_t)ldl_le_p(host);
++        case MO_SL:
++            return (int32_t)ldl_le_p(host);
++        case MO_UQ:
++            return ldq_le_p(host);
++        }
++    }
+ 
+     switch (mop & MO_SSIZE) {
+     case MO_UB:
+@@ -274,6 +360,24 @@
+ {
+     MemOp mop = get_memop(oi);
+     uintptr_t ra = (uintptr_t)tb_ptr;
++    void *host = tci_tlb_hit(env, taddr, oi, true);
++
++    if (host) {
++        switch (mop & MO_SIZE) {
++        case MO_UB:
++            stb_p(host, val);
++            return;
++        case MO_UW:
++            stw_le_p(host, val);
++            return;
++        case MO_UL:
++            stl_le_p(host, val);
++            return;
++        case MO_UQ:
++            stq_le_p(host, val);
++            return;
++        }
++    }
+ 
+     switch (mop & MO_SIZE) {
+     case MO_UB:
+@@ -293,47 +397,49 @@
+     }
+ }
+ 
+-static __thread int thread_idx;
+-
+-static inline int32_t get_counter_local(void *tb_ptr)
+-{
+-    return get_counter(tb_ptr, thread_idx);
+-}
++#include "wasm64-calls.c.inc"
+ 
+-static inline void set_counter_local(void *tb_ptr, int v)
++static inline unsigned tci_call_kind(const ffi_cif *cif)
+ {
+-    set_counter(tb_ptr, thread_idx, v);
+-}
++    unsigned n = cif->nargs, mask = 0;
+ 
+-static inline struct WasmInstanceInfo *get_info_local(void *tb_ptr)
+-{
+-    return get_info(tb_ptr, thread_idx);
++    if (n > 5 || cif->rtype->size > 8) {
++        return -1;
++    }
++    for (unsigned i = 0; i < n; i++) {
++        size_t size = cif->arg_types[i]->size;
++        if (size == 8) {
++            mask |= 1 << i;
++        } else if (size != 4) {
++            return -1;
++        }
++    }
++    return (n << 5 | mask) * 3 + (cif->rtype->type == FFI_TYPE_VOID ? 0 :
++                                  cif->rtype->size == 8 ? 2 : 1);
+ }
+ 
+-static inline void set_info_local(void *tb_ptr, struct WasmInstanceInfo *info)
+-{
+-    set_info(tb_ptr, thread_idx, info);
+-}
++static __thread int thread_idx;
+ 
+ /*
+- * inc_counter increments the execution counter in the specified TB.
+- * If the counter reaches the limit, it returns true otherwise returns false.
++ * Whether the interpreter should leave this block to tcg_qemu_tb_exec, because
++ * it is compiled or about to be. Otherwise counts that it runs.
+  */
+ static inline bool inc_counter(void *tb_ptr)
+ {
+-    int32_t counter = get_counter_local(tb_ptr);
+-    if ((counter >= 0) && (counter < INSTANTIATE_NUM)) {
+-        set_counter_local(tb_ptr, counter + 1);
+-    } else {
+-        return true; /* enter to wasm TB */
++    struct WasmTBHeader *h = tb_ptr;
++
++    if (h->func_ptr[thread_idx] || h->counter_ptr[thread_idx] >= HOT_NUM - 1 ||
++        (h->wasm_size && !h->counter_ptr[thread_idx])) {
++        return true;
+     }
++    h->counter_ptr[thread_idx]++;
+     return false;
+ }
+ 
+ static __thread struct WasmContext ctx = {
+     .tb_ptr = 0,
+     .stack = NULL,
+-    .do_init = 1,
++    .paused = 0,
+     .buf128 = NULL,
+ };
+ 
+@@ -375,6 +481,12 @@
+                 func = ((void **)ptr)[0];
+                 cif = ((void **)ptr)[1];
+ 
++                /* Helper functions may need to access the "return address" */
++                tci_tb_ptr = (uintptr_t)tb_ptr;
++                if (tci_call_direct(tci_call_kind(cif), func, stack)) {
++                    goto called;
++                }
++
+                 n = cif->nargs;
+                 for (i = s = 0; i < n; ++i) {
+                     ffi_type *t = cif->arg_types[i];
+@@ -382,10 +494,9 @@
+                     s += DIV_ROUND_UP(t->size, 8);
+                 }
+ 
+-                /* Helper functions may need to access the "return address" */
+-                tci_tb_ptr = (uintptr_t)tb_ptr;
+                 ffi_call(cif, func, stack, call_slots);
+             }
++        called:
+ 
+             switch (len) {
+             case 0: /* void */
+@@ -686,120 +797,197 @@
+     }
+ }
+ 
+-/*
+- * The maximum number of instances that can exist simultaneously
+- *
+- * If this limit is reached and a new instance is required, older instances are
+- * removed to allow creation of new ones without exceeding the browser's limit.
+- */
+-#define MAX_INSTANCES 12000
+-
+-static int instances_global;
+-
+-/* Avoid overwrapping of begin/end pointers */
+-#define INSTANCES_BUF_MAX (MAX_INSTANCES + 1)
+-
+-static __thread struct WasmInstanceInfo instances[INSTANCES_BUF_MAX];
+-static __thread int instances_begin;
+-static __thread int instances_end;
++typedef struct WasmBuf {
++    uint8_t *data;
++    size_t len;
++    size_t size;
++} WasmBuf;
++
++static void out(WasmBuf *b, const void *data, size_t len)
++{
++    if (b->len + len > b->size) {
++        b->size = (b->len + len) * 2;
++        b->data = g_realloc(b->data, b->size);
++    }
++    memcpy(b->data + b->len, data, len);
++    b->len += len;
++}
+ 
+-static void add_instance(wasm_tb_func tb_func, void *tb_ptr)
++static void out8(WasmBuf *b, uint8_t v)
+ {
+-    instances[instances_end].tb_func = tb_func;
+-    instances[instances_end].tb_ptr = tb_ptr;
+-    set_info_local(tb_ptr, &(instances[instances_end]));
+-    instances_end  = (instances_end + 1) % INSTANCES_BUF_MAX;
+-
+-    qatomic_inc(&instances_global);
++    out(b, &v, 1);
+ }
+ 
+-static __thread int instance_pending_gc;
+-static __thread int instance_done_gc;
++/* Unsigned LEB128 */
++static void out_num(WasmBuf *b, uint32_t v)
++{
++    do {
++        uint8_t byte = v & 0x7f;
++        v >>= 7;
++        out8(b, byte | (v ? 0x80 : 0));
++    } while (v);
++}
+ 
+-static void remove_old_instances(void)
++/* Signed LEB128 of a positive number */
++static void out_i32_const(WasmBuf *b, uint32_t v)
+ {
+-    int num;
+-    if (instance_pending_gc > 0) {
+-        return;
+-    }
+-    if (instances_begin <= instances_end) {
+-        num = instances_end - instances_begin;
+-    } else {
+-        num = instances_end + (INSTANCES_BUF_MAX - instances_begin);
++    out8(b, 0x41);
++    while (v >= 0x40) {
++        out8(b, (v & 0x7f) | 0x80);
++        v >>= 7;
+     }
+-    /* removes the half of the oldest instances in the buffer */
+-    num /= 2;
+-    for (int i = 0; i < num; i++) {
+-        EM_ASM({ removeFunction($0); }, instances[instances_begin].tb_func);
+-        instances[instances_begin].tb_ptr = NULL;
+-        instances_begin = (instances_begin + 1) % INSTANCES_BUF_MAX;
+-    }
+-    instance_pending_gc += num;
++    out8(b, v);
+ }
+ 
+-static bool can_add_instance(void)
++/* Starts a section. Its size always takes five bytes and is known at the end */
++static size_t section(WasmBuf *b, uint8_t id)
+ {
+-    return qatomic_read(&instances_global) < MAX_INSTANCES;
++    static const uint8_t size[] = { 0x80, 0x80, 0x80, 0x80, 0x00 };
++
++    out8(b, id);
++    out(b, size, sizeof(size));
++    return b->len;
+ }
+ 
+-static wasm_tb_func get_instance_from_tb(void *tb_ptr)
++static void section_end(WasmBuf *b, size_t start)
+ {
+-    struct WasmInstanceInfo *elm = get_info_local(tb_ptr);
+-    if (elm == NULL) {
+-        return NULL;
+-    }
+-    if (elm->tb_ptr != tb_ptr) {
+-        /*
+-         * This TB was instantiated before, but has been removed. Set counter to
+-         * the max value so that this will be instantiated.
+-         */
+-        set_counter_local(tb_ptr, INSTANTIATE_NUM);
+-        set_info_local(tb_ptr, NULL);
+-        return NULL;
++    uint32_t size = b->len - start;
++
++    for (int i = 0; i < 5; i++) {
++        b->data[start - 5 + i] = (size & 0x7f) | (i < 4 ? 0x80 : 0);
++        size >>= 7;
+     }
+-    return elm->tb_func;
+ }
+ 
+-static void check_gc_completion(void)
++/* Blocks that wait for the next module */
++static __thread void *pending[BATCH_NUM];
++static __thread int pending_num;
++/* The next free table entry, and the end of the ones reserved so far */
++static __thread uint32_t table_next, table_end;
++static __thread unsigned flush_count;
++
++/*
++ * When the buffer for generated code is full, QEMU drops all blocks. Their
++ * table entries can then be used again.
++ */
++static void check_flush(void)
+ {
+-    if (instance_done_gc > 0) {
+-        qatomic_sub(&instances_global, instance_done_gc);
+-        instance_pending_gc -= instance_done_gc;
+-        instance_done_gc = 0;
++    static __thread uint32_t table_first;
++    unsigned count = qatomic_read(&tb_ctx.tb_flush_count);
++
++    if (unlikely(!table_end)) {
++        table_first = table_next = grow_table(65536);
++        table_end = table_first + 65536;
++        flush_count = count;
++    } else if (unlikely(count != flush_count)) {
++        flush_count = count;
++        pending_num = 0;
++        table_next = table_first;
+     }
+ }
+ 
+-EM_JS_PRE(void, init_wasm_js, (void *instance_done_gc),
++static void compile_pending(void)
+ {
+-    Module.__wasm_tb = {
+-        inst_gc_registry: new FinalizationRegistry((i) => {
+-            if (i == "tbinstance") {
+-                const memory_v = new DataView(HEAP8.buffer);
+-                let v = memory_v.getInt32(DEC_PTR(instance_done_gc), true);
+-                memory_v.setInt32(DEC_PTR(instance_done_gc), v + 1, true);
+-            }
+-        })
++    static const uint8_t start[] = {
++        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, /* magic, version */
+     };
+-});
++    static const uint8_t types[] = {
++        0x60, 0x01, 0x7e, 0x01, 0x7e, /* 0: a block, (ctx) -> res */
++        0x60, 0x00, 0x01, 0x7f,       /* 1: the Asyncify state */
++    };
++    static const uint8_t env[] = {
++        0x03, 'e', 'n', 'v', 0x06, 'm', 'e', 'm', 'o', 'r', 'y',
++#if defined(WASM64_MEMORY64_2)
++        0x02, 0x03, 0x00, 0x80, 0x80, 0x04, /* shared, 0 to 65536 pages */
++#else
++        0x02, 0x07, 0x00, 0x80, 0x80, 0x10, /* 64 bits, 0 to 262144 pages */
++#endif
++        0x03, 'e', 'n', 'v', 0x05, 't', 'a', 'b', 'l', 'e',
++        0x01, 0x70, 0x00, 0x00,             /* functions, at least 0 */
++        0x06, 'h', 'e', 'l', 'p', 'e', 'r', 0x01, 'u', 0x00, 0x01,
++    };
++    static const uint8_t variable[] = { 0x7e, 0x01, 0x42, 0x00, 0x0b };
++    static __thread WasmBuf b;
++    size_t s;
++    int n = pending_num;
++
++    pending_num = 0;
++    if (table_next + n > table_end) {
++        /* Entries have to be in one piece, so skip what is left */
++        table_next = grow_table(65536);
++        table_end = table_next + 65536;
++    }
+ 
+-#define MAX_EXEC_NUM 50000
+-static __thread int exec_cnt = MAX_EXEC_NUM;
+-static inline void trysleep(void)
+-{
+-    /*
+-     * Even during running TBs continuously, try to return the control
+-     * to the browser periodically and allow browsers doing tasks.
+-     */
+-    if (--exec_cnt == 0) {
+-        if (!can_add_instance()) {
+-            emscripten_sleep(0);
+-            check_gc_completion();
+-        }
+-        exec_cnt = MAX_EXEC_NUM;
++    b.len = 0;
++    out(&b, start, sizeof(start));
++
++    s = section(&b, 1); /* types */
++    out_num(&b, 2 + wasm_helpers_len);
++    out(&b, types, sizeof(types));
++    for (unsigned i = 0; i < wasm_helpers_len; i++) {
++        out(&b, wasm_helpers[i].type, wasm_helpers[i].type_len);
+     }
++    section_end(&b, s);
++
++    s = section(&b, 2); /* imports */
++    out_num(&b, 3 + wasm_helpers_len);
++    out(&b, env, sizeof(env));
++    for (unsigned i = 0; i < wasm_helpers_len; i++) {
++        char name[24];
++        int len = snprintf(name + 8, sizeof(name) - 8, "%u", i);
++
++        memcpy(name, "\6helper", 7);
++        name[7] = len;
++        out(&b, name, 8 + len);
++        out8(&b, 0x00);
++        out_num(&b, 2 + i);
++    }
++    section_end(&b, s);
++
++    s = section(&b, 3); /* functions */
++    out_num(&b, n);
++    for (int i = 0; i < n; i++) {
++        out8(&b, 0x00);
++    }
++    section_end(&b, s);
++
++    s = section(&b, 6); /* variables for paused blocks */
++    out_num(&b, 17);
++    for (int i = 0; i < 17; i++) {
++        out(&b, variable, sizeof(variable));
++    }
++    section_end(&b, s);
++
++    s = section(&b, 9); /* table entries */
++    out8(&b, 0x01);
++    out8(&b, 0x00);
++    out_i32_const(&b, table_next);
++    out8(&b, 0x0b);
++    out_num(&b, n);
++    for (int i = 0; i < n; i++) {
++        out_num(&b, 1 + wasm_helpers_len + i);
++    }
++    section_end(&b, s);
++
++    s = section(&b, 10); /* code */
++    out_num(&b, n);
++    for (int i = 0; i < n; i++) {
++        struct WasmTBHeader *h = pending[i];
++        out(&b, h->wasm_ptr, h->wasm_size);
++    }
++    section_end(&b, s);
++
++    instantiate_wasm(b.data, b.len, wasm_helpers, sizeof(wasm_helpers[0]),
++                     wasm_helpers_len);
++    for (int i = 0; i < n; i++) {
++        struct WasmTBHeader *h = pending[i];
++        h->func_ptr[thread_idx] = (wasm_tb_func)(uintptr_t)(table_next + i);
++    }
++    table_next += n;
+ }
+ 
+ static int thread_idx_max;
++static wasm_tb_func enter;
+ 
+ static void init_wasm(void)
+ {
+@@ -807,52 +995,59 @@
+     ctx.stack = g_malloc(TCG_STATIC_CALL_ARGS_SIZE + TCG_STATIC_FRAME_SIZE);
+     ctx.buf128 = g_malloc(16);
+     ctx.tci_tb_ptr = (uint32_t *)&tci_tb_ptr;
+-    init_wasm_js(&instance_done_gc);
++    /* Generated code only looks at the first entry of WasmTBHeader.func_ptr */
++    g_assert(thread_idx == 0);
++    enter = (wasm_tb_func)(uintptr_t)
++        init_wasm_js(offsetof(struct WasmContext, func));
+ }
+ 
+ static __thread bool initdone;
+ 
+ uintptr_t tcg_qemu_tb_exec(CPUArchState *env, const void *v_tb_ptr)
+ {
+-    if (!initdone) {
++    if (unlikely(!initdone)) {
+         init_wasm();
+         initdone = true;
+     }
++    check_flush();
+     ctx.env = env;
+     ctx.tb_ptr = (void *)v_tb_ptr;
+     while (true) {
+-        trysleep();
+         uintptr_t res;
+-        wasm_tb_func tb_func = get_instance_from_tb(ctx.tb_ptr);
+-        if (tb_func) {
+-            /*
+-             * Call the Wasm instance
+-             */
+-            res = call_wasm_tb(tb_func, &ctx);
+-        } else if (!inc_counter(ctx.tb_ptr)) {
+-            /*
+-             * Run it on TCI because the counter value is small
+-             */
+-            res = tcg_qemu_tb_exec_tci(env);
+-        } else if (!can_add_instance()) {
++        struct WasmTBHeader *h = ctx.tb_ptr;
++        wasm_tb_func func = h->func_ptr[thread_idx];
++
++        if (unlikely(!func)) {
++            int count = ++h->counter_ptr[thread_idx];
++
++            if (!h->wasm_size) {
++                if (count >= HOT_NUM) {
++                    /* cpu_loop_exec_tb drops it, to be translated again */
++                    h->counter_ptr[thread_idx] = 0;
++                    tcg_wasm_hot = true;
++                    return (uintptr_t)tcg_tb_lookup((uintptr_t)h) |
++                           TB_EXIT_REQUESTED;
++                }
++            } else {
++                if (count == 1) {
++                    pending[pending_num++] = h;
++                }
++                if (pending_num == BATCH_NUM || count >= HOT_NUM) {
++                    compile_pending();
++                    func = h->func_ptr[thread_idx];
++                }
++            }
++        }
++        if (func) {
+             /*
+-             * Too many instances has been created, try removing older
+-             * instances and keep running this TB on TCI
++             * Blocks jump to each other, so another one may be running when
++             * Asyncify pauses. Resuming repeats this call, and `enter` goes to
++             * the block that is in ctx.func by then.
+              */
+-            remove_old_instances();
+-            check_gc_completion();
+-            res = tcg_qemu_tb_exec_tci(env);
++            ctx.func = (uintptr_t)func;
++            res = enter(&ctx);
+         } else {
+-            /*
+-             * Instantiate and run the Wasm module
+-             */
+-            struct WasmTBHeader *header = (struct WasmTBHeader *)ctx.tb_ptr;
+-            tb_func = (wasm_tb_func)instantiate_wasm(header->wasm_ptr,
+-                                                     header->wasm_size,
+-                                                     header->import_ptr,
+-                                                     header->import_size);
+-            add_instance(tb_func, ctx.tb_ptr);
+-            res = call_wasm_tb(tb_func, &ctx);
++            res = tcg_qemu_tb_exec_tci(env);
+         }
+         if (!ctx.tb_ptr) {
+             return res;
+--- a/tcg/wasm64.h
++++ b/tcg/wasm64.h
+@@ -32,27 +32,28 @@
+     uint64_t *stack;
+ 
+     /*
+-     * Flag indicating whether to initialize the block index(1) or not(0).
++     * The compiled function to start with.
+      */
+-    uint32_t do_init;
++    uintptr_t func;
++
++    /*
++     * Set while Asyncify pauses `func`, which then has to restore its variables.
++     */
++    uint32_t paused;
+ };
+ 
+ /* Instantiated Wasm function of a TB */
+ typedef uintptr_t (*wasm_tb_func)(struct WasmContext *);
+ 
+-static inline uintptr_t call_wasm_tb(wasm_tb_func f, struct WasmContext *ctx)
+-{
+-    ctx->do_init = 1; /* reset the block index (rewinding will skip this) */
+-    return f(ctx);
+-}
+ 
+-/*
+- * WasmInstanceInfo holds the relationship between TB and Wasm instance.
+- */
+-struct WasmInstanceInfo {
+-    void *tb_ptr;
+-    wasm_tb_func tb_func;
++/* A function of QEMU that blocks call, with its Wasm type */
++struct WasmHelper {
++    intptr_t func;
++    uint8_t type[20];
++    unsigned type_len;
+ };
++extern struct WasmHelper *wasm_helpers;
++extern unsigned wasm_helpers_len;
+ 
+ /*
+  * A TB of the Wasm backend starts from a header which contains pointers for
+@@ -65,27 +66,21 @@
+     void *tci_ptr;
+ 
+     /*
+-     * Pointer to the region containing Wasm instructions.
++     * Pointer to the block as a Wasm function: its size, variables and code.
+      */
+     void *wasm_ptr;
+     int wasm_size;
+ 
+     /*
+-     * Pointer to the array containing imported function pointers.
+-     */
+-    void *import_ptr;
+-    int import_size;
+-
+-    /*
+      * Counter holds how many times the TB is executed before the instantiation
+      * for each thread.
+      */
+     int32_t *counter_ptr;
+ 
+     /*
+-     * Pointer to the instance information on each thread.
++     * The compiled function on each thread, or NULL.
+      */
+-    struct WasmInstanceInfo **info_ptr;
++    wasm_tb_func *func_ptr;
+ };
+ 
+ static inline void *get_tci_ptr(void *tb_ptr)
+@@ -93,25 +88,4 @@
+     return ((struct WasmTBHeader *)tb_ptr)->tci_ptr;
+ }
+ 
+-static inline int32_t get_counter(void *tb_ptr, int idx)
+-{
+-    return ((struct WasmTBHeader *)tb_ptr)->counter_ptr[idx];
+-}
+-
+-static inline void set_counter(void *tb_ptr, int idx, int v)
+-{
+-    ((struct WasmTBHeader *)tb_ptr)->counter_ptr[idx] = v;
+-}
+-
+-static inline struct WasmInstanceInfo *get_info(void *tb_ptr, int idx)
+-{
+-    return ((struct WasmTBHeader *)tb_ptr)->info_ptr[idx];
+-}
+-
+-static inline void set_info(void *tb_ptr, int idx,
+-                            struct WasmInstanceInfo *info)
+-{
+-    ((struct WasmTBHeader *)tb_ptr)->info_ptr[idx] = info;
+-}
+-
+ #endif
+--- a/tcg/wasm64/tcg-target-mo.h
++++ b/tcg/wasm64/tcg-target-mo.h
+@@ -15,6 +15,6 @@
+  * on the host.  But if you want performance, you use the normal backend.
+  * We prefer consistency across hosts on this.
+  */
+-#define TCG_TARGET_DEFAULT_MO  0
++#define TCG_TARGET_DEFAULT_MO (TCG_MO_ALL & ~TCG_MO_ST_LD)
+ 
+ #endif
+--- a/tcg/wasm64/tcg-target.c.inc
++++ b/tcg/wasm64/tcg-target.c.inc
+@@ -150,10 +150,15 @@
+     15, /* TCG_REG_R15 */
+ };
+ 
+-#define REG_IDX(r) tcg_target_reg_index[r]
+-
+-/* Global variable used for storing the current block index */
+-#define BLOCK_IDX 16
++/*
++ * Registers and the current block index are local variables. While Asyncify
++ * pauses a block they are kept in the module's global variables, which come in
++ * the same order.
++ */
++#define SAVED_VARS 17
++#define FIRST_SAVED_LOCAL 4
++#define REG_IDX(r) (FIRST_SAVED_LOCAL + tcg_target_reg_index[r])
++#define BLOCK_IDX (FIRST_SAVED_LOCAL + 16)
+ 
+ /* Local variable pointing to WasmContext */
+ #define CTX_IDX 0
+@@ -164,7 +169,8 @@
+ #define TMP64_LOCAL_1_IDX 3
+ 
+ /* Function index */
+-#define CHECK_UNWINDING_IDX 0 /* A function to check the Asyncify status */
++#define CHECK_UNWINDING_IDX 0 /* A function that returns the Asyncify state */
++#define ASYNCIFY_UNWINDING 1
+ #define HELPER_IDX_START 1 /* The first index of helper functions */
+ 
+ #define PTR_TYPE 0x7e
+@@ -172,12 +178,14 @@
+ typedef enum {
+     OPC_UNREACHABLE = 0x00,
+     OPC_LOOP = 0x03,
++    OPC_BLOCK = 0x02,
+     OPC_IF = 0x04,
+     OPC_ELSE = 0x05,
+     OPC_END = 0x0b,
+     OPC_BR = 0x0c,
+     OPC_RETURN = 0x0f,
+     OPC_CALL = 0x10,
++    OPC_RETURN_CALL_INDIRECT = 0x13,
+     OPC_LOCAL_GET = 0x20,
+     OPC_LOCAL_SET = 0x21,
+     OPC_LOCAL_TEE = 0x22,
+@@ -345,30 +353,63 @@
+ }
+ 
+ /*
+- * wasm code is generataed in the dynamically allocated buffer which
+- * are managed as a linked list.
++ * Most blocks run only a few times. They are first translated for the
++ * interpreter only, and once more with Wasm code when they turn out to be hot.
+  */
+-static __thread LinkedBuf sub_buf;
++__thread bool tcg_wasm_hot;
++static __thread bool emit_wasm;
++
++/* The Wasm code of the current block */
++static __thread struct {
++    uint8_t *data;
++    size_t len;
++    size_t size;
++} sub_buf;
+ 
+ static void init_sub_buf(void)
+ {
+-    QSIMPLEQ_INIT(&sub_buf);
++    sub_buf.len = 0;
+ }
+ static int sub_buf_len(void)
+ {
+-    return linked_buf_len(&sub_buf);
++    return sub_buf.len;
+ }
+-static void tcg_wasm_out8(TCGContext *s, uint8_t v)
++static inline void tcg_wasm_out8(TCGContext *s, uint8_t v)
+ {
+-    linked_buf_out8(&sub_buf, v);
++    if (!emit_wasm) {
++        return;
++    }
++    if (unlikely(sub_buf.len == sub_buf.size)) {
++        sub_buf.size = MAX(sub_buf.size * 2, 65536);
++        sub_buf.data = g_realloc(sub_buf.data, sub_buf.size);
++    }
++    sub_buf.data[sub_buf.len++] = v;
+ }
+ static void tcg_wasm_out_leb128(TCGContext *s, uint64_t v)
+ {
+-    linked_buf_out_leb128(&sub_buf, v);
++    if (!emit_wasm) {
++        return;
++    }
++    do {
++        uint8_t b = v & 0x7f;
++        v >>= 7;
++        tcg_wasm_out8(s, b | (v ? 0x80 : 0));
++    } while (v);
+ }
+ static void tcg_wasm_out_sleb128(TCGContext *s, int64_t v)
+ {
+-    linked_buf_out_sleb128(&sub_buf, v);
++    if (!emit_wasm) {
++        return;
++    }
++    while (true) {
++        uint8_t b = v & 0x7f;
++        v >>= 7;
++        if ((v == 0 && !(b & 0x40)) || (v == -1 && (b & 0x40))) {
++            tcg_wasm_out8(s, b);
++            return;
++        }
++        tcg_wasm_out8(s, b | 0x80);
++    }
+ }
+ 
+ static void tcg_wasm_out_op(TCGContext *s, WasmInsn opc)
+@@ -377,16 +418,25 @@
+ }
+ static void tcg_wasm_out_op_idx(TCGContext *s, WasmInsn opc, uint32_t idx)
+ {
++    if (!emit_wasm) {
++        return;
++    }
+     tcg_wasm_out8(s, opc);
+     tcg_wasm_out_leb128(s, idx);
+ }
+ static void tcg_wasm_out_op_block(TCGContext *s, WasmInsn opc, WasmBlockType t)
+ {
++    if (!emit_wasm) {
++        return;
++    }
+     tcg_wasm_out8(s, opc);
+     tcg_wasm_out8(s, t);
+ }
+ static void tcg_wasm_out_op_const(TCGContext *s, WasmInsn opc, int64_t v)
+ {
++    if (!emit_wasm) {
++        return;
++    }
+     tcg_wasm_out8(s, opc);
+     switch (opc) {
+     case OPC_I32_CONST:
+@@ -403,10 +453,10 @@
+ static void tcg_wasm_out_o1_i2(
+     TCGContext *s, WasmInsn opc, TCGReg ret, TCGReg arg1, TCGReg arg2)
+ {
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(arg1));
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(arg2));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(arg1));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(arg2));
+     tcg_wasm_out_op(s, opc);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(ret));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(ret));
+ }
+ static void tcg_wasm_out_o1_i2_type(
+     TCGContext *s, TCGType type, WasmInsn opc32, WasmInsn opc64,
+@@ -414,13 +464,13 @@
+ {
+     switch (type) {
+     case TCG_TYPE_I32:
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(arg1));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(arg1));
+         tcg_wasm_out_op(s, OPC_I32_WRAP_I64);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(arg2));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(arg2));
+         tcg_wasm_out_op(s, OPC_I32_WRAP_I64);
+         tcg_wasm_out_op(s, opc32);
+         tcg_wasm_out_op(s, OPC_I64_EXTEND_I32_U);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(ret));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(ret));
+         break;
+     case TCG_TYPE_I64:
+         tcg_wasm_out_o1_i2(s, opc64, ret, arg1, arg2);
+@@ -451,15 +501,15 @@
+ {
+     switch (type) {
+     case TCG_TYPE_I32:
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(arg1));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(arg1));
+         tcg_wasm_out_op(s, OPC_I32_WRAP_I64);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(arg2));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(arg2));
+         tcg_wasm_out_op(s, OPC_I32_WRAP_I64);
+         tcg_wasm_out_op(s, tcg_cond_to_inst[cond].i32);
+         break;
+     case TCG_TYPE_I64:
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(arg1));
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(arg2));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(arg1));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(arg2));
+         tcg_wasm_out_op(s, tcg_cond_to_inst[cond].i64);
+         break;
+     default:
+@@ -472,7 +522,7 @@
+ {
+     tcg_wasm_out_cond(s, type, cond, arg1, arg2);
+     tcg_wasm_out_op(s, OPC_I64_EXTEND_I32_U);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(ret));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(ret));
+ }
+ 
+ static void tcg_wasm_out_negsetcond(TCGContext *s, TCGType type, TCGReg ret,
+@@ -482,7 +532,7 @@
+     tcg_wasm_out_cond(s, type, cond, arg1, arg2);
+     tcg_wasm_out_op(s, OPC_I64_EXTEND_I32_U);
+     tcg_wasm_out_op(s, OPC_I64_SUB);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(ret));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(ret));
+ }
+ 
+ static void tcg_wasm_out_movcond(TCGContext *s, TCGType type, TCGReg ret,
+@@ -492,17 +542,17 @@
+ {
+     tcg_wasm_out_cond(s, type, cond, c1, c2);
+     tcg_wasm_out_op_block(s, OPC_IF, BLOCK_I64);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(v1));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(v1));
+     tcg_wasm_out_op(s, OPC_ELSE);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(v2));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(v2));
+     tcg_wasm_out_op(s, OPC_END);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(ret));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(ret));
+ }
+ 
+ static void tcg_wasm_out_sextract(TCGContext *s, TCGReg dest, TCGReg arg1,
+                                   int pos, int len)
+ {
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(arg1));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(arg1));
+ 
+     if (pos == 0) {
+         switch (len) {
+@@ -523,14 +573,14 @@
+         g_assert_not_reached();
+     }
+ 
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(dest));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(dest));
+ }
+ 
+ static void tcg_wasm_out_extract(TCGContext *s, TCGReg dest, TCGReg arg1,
+                                  int pos, int len)
+ {
+     int64_t mask = ~0ULL >> (64 - len);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(arg1));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(arg1));
+     if (pos > 0) {
+         tcg_wasm_out_op_const(s, OPC_I64_CONST, pos);
+         tcg_wasm_out_op(s, OPC_I64_SHR_U);
+@@ -539,7 +589,7 @@
+         tcg_wasm_out_op_const(s, OPC_I64_CONST, mask);
+         tcg_wasm_out_op(s, OPC_I64_AND);
+     }
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(dest));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(dest));
+ }
+ 
+ /*
+@@ -555,6 +605,9 @@
+ static void tcg_wasm_out_op_ldst(
+     TCGContext *s, WasmInsn instr, uint32_t a, wasm_ldst_offset_t o)
+ {
++    if (!emit_wasm) {
++        return;
++    }
+     tcg_wasm_out_op(s, instr);
+     tcg_wasm_out_leb128(s, a);
+     tcg_wasm_out_leb128(s, (wasm_ldst_offset_t)o);
+@@ -594,25 +647,25 @@
+ static void tcg_wasm_out_ld(
+     TCGContext *s, WasmInsn opc, TCGReg val, TCGReg base, intptr_t offset)
+ {
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(base));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(base));
+     offset = tcg_wasm_out_norm_ptr(s, offset);
+     tcg_wasm_out_op_ldst(s, opc, 0, offset);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(val));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(val));
+ }
+ 
+ static void tcg_wasm_out_st(
+     TCGContext *s, WasmInsn opc, TCGReg val, TCGReg base, intptr_t offset)
+ {
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(base));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(base));
+     offset = tcg_wasm_out_norm_ptr(s, offset);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(val));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(val));
+     tcg_wasm_out_op_ldst(s, opc, 0, offset);
+ }
+ 
+ static void tcg_wasm_out_mov(TCGContext *s, TCGReg ret, TCGReg arg)
+ {
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(arg));
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(ret));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(arg));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(ret));
+ }
+ 
+ static void tcg_wasm_out_movi(TCGContext *s, TCGType type,
+@@ -628,22 +681,22 @@
+    default:
+        g_assert_not_reached();
+    }
+-   tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(ret));
++   tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(ret));
+ }
+ 
+ static void tcg_wasm_out_neg(TCGContext *s, TCGReg ret, TCGReg arg)
+ {
+     tcg_wasm_out_op_const(s, OPC_I64_CONST, 0);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(arg));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(arg));
+     tcg_wasm_out_op(s, OPC_I64_SUB);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(ret));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(ret));
+ }
+ 
+ static void tcg_wasm_out_ctpop64(TCGContext *s, TCGReg ret, TCGReg arg)
+ {
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(arg));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(arg));
+     tcg_wasm_out_op(s, OPC_I64_POPCNT);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(ret));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(ret));
+ }
+ 
+ static void tcg_wasm_out_cz(
+@@ -652,30 +705,30 @@
+ {
+     switch (type) {
+     case TCG_TYPE_I32:
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(arg1));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(arg1));
+         tcg_wasm_out_op(s, OPC_I32_WRAP_I64);
+         tcg_wasm_out_op(s, OPC_I32_EQZ);
+         tcg_wasm_out_op_block(s, OPC_IF, BLOCK_I32);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(arg2));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(arg2));
+         tcg_wasm_out_op(s, OPC_I32_WRAP_I64);
+         tcg_wasm_out_op(s, OPC_ELSE);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(arg1));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(arg1));
+         tcg_wasm_out_op(s, OPC_I32_WRAP_I64);
+         tcg_wasm_out_op(s, opc32);
+         tcg_wasm_out_op(s, OPC_END);
+         tcg_wasm_out_op(s, OPC_I64_EXTEND_I32_U);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(ret));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(ret));
+         break;
+     case TCG_TYPE_I64:
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(arg1));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(arg1));
+         tcg_wasm_out_op(s, OPC_I64_EQZ);
+         tcg_wasm_out_op_block(s, OPC_IF, BLOCK_I64);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(arg2));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(arg2));
+         tcg_wasm_out_op(s, OPC_ELSE);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(arg1));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(arg1));
+         tcg_wasm_out_op(s, opc64);
+         tcg_wasm_out_op(s, OPC_END);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(ret));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(ret));
+         break;
+     default:
+         g_assert_not_reached();
+@@ -742,7 +795,7 @@
+     tcg_wasm_out_op(s, OPC_END); /* close this block */
+ 
+     /* next block */
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, BLOCK_IDX);
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, BLOCK_IDX);
+     tcg_wasm_out_op_const(s, OPC_I64_CONST, ++cur_block_idx);
+     tcg_wasm_out_op(s, OPC_I64_LE_U);
+     tcg_wasm_out_op_block(s, OPC_IF, BLOCK_NORET);
+@@ -770,7 +823,7 @@
+     tcg_wasm_out8(s, 0x80);
+     tcg_wasm_out8(s, 0x80);
+     tcg_wasm_out8(s, 0x00);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, BLOCK_IDX);
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, BLOCK_IDX);
+     if (get_block_of_label(l->id) != -1) {
+         /*
+          * The label is placed before this br, branch to the top of loop
+@@ -823,12 +876,13 @@
+     tcg_wasm_out_op(s, OPC_RETURN);
+ }
+ 
+-static void tcg_wasm_out_goto(TCGContext *s, TCGReg target, int block_depth)
++static void tcg_wasm_out_goto(TCGContext *s, TCGReg target, int block_depth,
++                              bool may_be_null)
+ {
+     intptr_t ofs;
+ 
+     /* Check if the target TB is the same as the current TB */
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(target));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(target));
+     ofs = tcg_wasm_out_get_ctx(s, CTX_OFFSET(tb_ptr));
+     tcg_wasm_out_op_ldst(s, OPC_I64_LOAD, 0, ofs);
+     tcg_wasm_out_op(s, OPC_I64_EQ);
+@@ -839,21 +893,49 @@
+      */
+     tcg_wasm_out_op_block(s, OPC_IF, BLOCK_NORET);
+     tcg_wasm_out_op_const(s, OPC_I64_CONST, 0);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, BLOCK_IDX);
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, BLOCK_IDX);
+     tcg_wasm_out_op_idx(s, OPC_BR, block_depth); /* br to the top of loop */
+     tcg_wasm_out_op(s, OPC_END);
+ 
+-    /* Store the target TB to ctx.tb_ptr and return */
++    /* Store the target TB to ctx.tb_ptr */
+     ofs = tcg_wasm_out_get_ctx(s, CTX_OFFSET(tb_ptr));
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(target));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(target));
+     tcg_wasm_out_op_ldst(s, OPC_I64_STORE, 0, ofs);
++
++    /* Jump there if it is compiled, and otherwise return */
++    if (may_be_null) {
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(target));
++        tcg_wasm_out_op(s, OPC_I64_EQZ);
++        tcg_wasm_out_op(s, OPC_I32_EQZ);
++        tcg_wasm_out_op_block(s, OPC_IF, BLOCK_NORET);
++    }
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(target));
++    ofs = tcg_wasm_out_norm_ptr(s, offsetof(struct WasmTBHeader, func_ptr));
++    tcg_wasm_out_op_ldst(s, OPC_I64_LOAD, 0, ofs);
++    ofs = tcg_wasm_out_norm_ptr(s, 0);
++    tcg_wasm_out_op_ldst(s, OPC_I64_LOAD, 0, ofs);
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_TEE, TMP64_LOCAL_1_IDX);
++    tcg_wasm_out_op(s, OPC_I64_EQZ);
++    tcg_wasm_out_op(s, OPC_I32_EQZ);
++    tcg_wasm_out_op_block(s, OPC_IF, BLOCK_NORET);
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, CTX_IDX);
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, TMP64_LOCAL_1_IDX);
++#if defined(WASM64_MEMORY64_2)
++    tcg_wasm_out_op(s, OPC_I32_WRAP_I64);
++#endif
++    tcg_wasm_out_op_idx(s, OPC_RETURN_CALL_INDIRECT, 0); /* type of blocks */
++    tcg_wasm_out8(s, 0); /* table */
++    tcg_wasm_out_op(s, OPC_END);
++    if (may_be_null) {
++        tcg_wasm_out_op(s, OPC_END);
++    }
+     tcg_wasm_out_op_const(s, OPC_I64_CONST, 0);
+     tcg_wasm_out_op(s, OPC_RETURN);
+ }
+ 
+ static void tcg_wasm_out_goto_ptr(TCGContext *s, TCGReg arg)
+ {
+-    tcg_wasm_out_goto(s, arg, 2);
++    tcg_wasm_out_goto(s, arg, 2, true);
+ }
+ 
+ static void tcg_wasm_out_goto_tb(
+@@ -865,21 +947,21 @@
+     tcg_wasm_out_op_const(s, OPC_I64_CONST, get_jmp_target_addr(s, which));
+     ofs = tcg_wasm_out_norm_ptr(s, 0);
+     tcg_wasm_out_op_ldst(s, OPC_I64_LOAD, 0, ofs);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(TCG_REG_TMP));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(TCG_REG_TMP));
+ 
+     /* Goto the target TB if it's registered. */
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(TCG_REG_TMP));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(TCG_REG_TMP));
+     tcg_wasm_out_op_const(s, OPC_I64_CONST, cur_reset_ptr);
+     tcg_wasm_out_op(s, OPC_I64_NE);
+     tcg_wasm_out_op_block(s, OPC_IF, BLOCK_NORET);
+-    tcg_wasm_out_goto(s, TCG_REG_TMP, 3);
++    tcg_wasm_out_goto(s, TCG_REG_TMP, 3, false);
+     tcg_wasm_out_op(s, OPC_END);
+ }
+ 
+ static void push_arg_i64(TCGContext *s, int *stack_offset)
+ {
+     intptr_t ofs;
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(TCG_REG_CALL_STACK));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(TCG_REG_CALL_STACK));
+     ofs = tcg_wasm_out_norm_ptr(s, *stack_offset);
+     tcg_wasm_out_op_ldst(s, OPC_I64_LOAD, 0, ofs);
+     *stack_offset = *stack_offset + 8;
+@@ -913,7 +995,7 @@
+             push_arg_i64(s, &stack_offset);
+             break;
+         case dh_typecode_i128:
+-            tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(TCG_REG_CALL_STACK));
++            tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(TCG_REG_CALL_STACK));
+             tcg_wasm_out_op_const(s, OPC_I64_CONST, stack_offset);
+             tcg_wasm_out_op(s, OPC_I64_ADD);
+             stack_offset += 16;
+@@ -934,39 +1016,38 @@
+     case dh_typecode_i32:
+     case dh_typecode_s32:
+         tcg_wasm_out_op(s, OPC_I64_EXTEND_I32_S);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(TCG_REG_R0));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(TCG_REG_R0));
+         break;
+     case dh_typecode_i64:
+     case dh_typecode_s64:
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(TCG_REG_R0));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(TCG_REG_R0));
+         break;
+     case dh_typecode_i128:
+         ofs = tcg_wasm_out_get_ctx(s, CTX_OFFSET(buf128));
+         tcg_wasm_out_op_ldst(s, OPC_I64_LOAD, 0, ofs);
+         ofs = tcg_wasm_out_norm_ptr(s, 0);
+         tcg_wasm_out_op_ldst(s, OPC_I64_LOAD, 0, ofs);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(TCG_REG_R0));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(TCG_REG_R0));
+         ofs = tcg_wasm_out_get_ctx(s, CTX_OFFSET(buf128));
+         tcg_wasm_out_op_ldst(s, OPC_I64_LOAD, 0, ofs);
+         ofs = tcg_wasm_out_norm_ptr(s, 8);
+         tcg_wasm_out_op_ldst(s, OPC_I64_LOAD, 0, ofs);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(TCG_REG_R1));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(TCG_REG_R1));
+         break;
+     case dh_typecode_ptr:
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(TCG_REG_R0));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(TCG_REG_R0));
+         break;
+     default:
+         g_assert_not_reached();
+     }
+ }
+ 
++/*
++ * Helpers are numbered once for all blocks, so that the code of any block fits
++ * in any module. For each one its table index in QEMU and its Wasm type.
++ */
+ static __thread LinkedBuf types_buf;
+ 
+-static void init_types_buf(void)
+-{
+-    QSIMPLEQ_INIT(&types_buf);
+-}
+-
+ static void types_buf_out8(uint8_t v)
+ {
+     linked_buf_out8(&types_buf, v);
+@@ -1041,106 +1122,60 @@
+     }
+ }
+ 
+-static __thread LinkedBuf imports_buf;
+-
+-static void init_imports_buf(void)
+-{
+-    QSIMPLEQ_INIT(&imports_buf);
+-}
+-
+-static void imports_buf_out8(uint8_t v)
+-{
+-    linked_buf_out8(&imports_buf, v);
+-}
+-
+-typedef struct HelperInfo {
+-    intptr_t idx_on_qemu;
+-    QSIMPLEQ_ENTRY(HelperInfo) entry;
+-} HelperInfo;
+-
+-static __thread QSIMPLEQ_HEAD(, HelperInfo) helpers;
+-__thread uint32_t helper_idx;
+-
+-static void init_helpers(void)
+-{
+-    QSIMPLEQ_INIT(&helpers);
+-    helper_idx = HELPER_IDX_START;
+-}
++struct WasmHelper *wasm_helpers;
++unsigned wasm_helpers_len;
+ 
+ static uint32_t register_helper(TCGContext *s, intptr_t helper_idx_on_qemu)
+ {
+-    uint32_t typeidx = helper_idx + 1;
+-    char buf[11]; /* enough for decimal int max + NULL*/
+-    int n = snprintf(buf, sizeof(buf), "%d", helper_idx - HELPER_IDX_START);
+-
+     tcg_debug_assert(helper_idx_on_qemu >= 0);
+ 
+-    HelperInfo *e = tcg_malloc(sizeof(HelperInfo));
+-    e->idx_on_qemu = helper_idx_on_qemu;
+-    QSIMPLEQ_INSERT_TAIL(&helpers, e, entry);
+-
+-    tcg_debug_assert(n < sizeof(buf));
+-    imports_buf_out8(6); /* helper */
+-    imports_buf_out8(0x68);
+-    imports_buf_out8(0x65);
+-    imports_buf_out8(0x6c);
+-    imports_buf_out8(0x70);
+-    imports_buf_out8(0x65);
+-    imports_buf_out8(0x72);
+-    linked_buf_out_leb128(&imports_buf, (uint32_t)n);
+-    for (int i = 0; i < n; i++) {
+-        imports_buf_out8(buf[i]);
+-    }
+-    imports_buf_out8(0); /* type(0) */
+-    linked_buf_out_leb128(&imports_buf, typeidx);
+-
+-    return helper_idx++;
+-}
+-
+-static int helpers_len(void)
+-{
+-    int n = 0;
+-    HelperInfo *e;
+-
+-    QSIMPLEQ_FOREACH(e, &helpers, entry) {
+-        n++;
+-    }
+-    return n;
++    if (wasm_helpers_len % 256 == 0) {
++        wasm_helpers = g_renew(struct WasmHelper, wasm_helpers,
++                               wasm_helpers_len + 256);
++    }
++    wasm_helpers[wasm_helpers_len].func = helper_idx_on_qemu;
++    wasm_helpers[wasm_helpers_len].type_len = 0;
++    /* The caller describes the type in here, see end_helper_type */
++    QSIMPLEQ_INIT(&types_buf);
++    return HELPER_IDX_START + wasm_helpers_len++;
+ }
+ 
+-static int helpers_write_to_array(intptr_t *dst)
++static void end_helper_type(void)
+ {
+-    intptr_t *start = dst;
+-    HelperInfo *e;
++    struct WasmHelper *h = &wasm_helpers[wasm_helpers_len - 1];
+ 
+-    QSIMPLEQ_FOREACH(e, &helpers, entry) {
+-        *dst++ = e->idx_on_qemu;
+-    }
+-    return (intptr_t)dst - (intptr_t)start;
++    h->type_len = linked_buf_len(&types_buf);
++    g_assert(h->type_len <= sizeof(h->type));
++    linked_buf_write(&types_buf, h->type);
+ }
+ 
+ static int64_t get_helper_idx(TCGContext *s, intptr_t helper_idx_on_qemu)
+ {
+-    uint32_t idx = HELPER_IDX_START;
+-    HelperInfo *e;
++    static __thread uint32_t recent[1024];
++    uint32_t *slot = &recent[helper_idx_on_qemu % ARRAY_SIZE(recent)];
+ 
+-    QSIMPLEQ_FOREACH(e, &helpers, entry) {
+-        if (e->idx_on_qemu == helper_idx_on_qemu) {
+-            return idx;
++    if (*slot < wasm_helpers_len &&
++        wasm_helpers[*slot].func == helper_idx_on_qemu) {
++        return HELPER_IDX_START + *slot;
++    }
++    for (unsigned i = 0; i < wasm_helpers_len; i++) {
++        if (wasm_helpers[i].func == helper_idx_on_qemu) {
++            *slot = i;
++            return HELPER_IDX_START + i;
+         }
+-        idx++;
+     }
+     return -1;
+ }
+ 
+-static void tcg_wasm_out_handle_unwinding(TCGContext *s)
++/* `depth` is the number of blocks around this one inside the function */
++static void tcg_wasm_out_handle_unwinding(TCGContext *s, int depth)
+ {
+     tcg_wasm_out_op_idx(s, OPC_CALL, CHECK_UNWINDING_IDX);
+-    tcg_wasm_out_op(s, OPC_I32_EQZ);
++    tcg_wasm_out_op_const(s, OPC_I32_CONST, ASYNCIFY_UNWINDING);
++    tcg_wasm_out_op(s, OPC_I32_EQ);
+     tcg_wasm_out_op_block(s, OPC_IF, BLOCK_NORET);
+-    tcg_wasm_out_op_const(s, OPC_I64_CONST, 0);
+-    /* returns if unwinding */
+-    tcg_wasm_out_op(s, OPC_RETURN);
++    /* the end of the outermost block, which saves the variables */
++    tcg_wasm_out_op_idx(s, OPC_BR, depth);
+     tcg_wasm_out_op(s, OPC_END);
+ }
+ 
+@@ -1148,10 +1183,16 @@
+                               const TCGHelperInfo *info)
+ {
+     intptr_t ofs;
+-    int64_t func_idx = get_helper_idx(s, func);
++    int64_t func_idx;
++
++    if (!emit_wasm) {
++        return;
++    }
++    func_idx = get_helper_idx(s, func);
+     if (func_idx < 0) {
+         func_idx = register_helper(s, func);
+         gen_func_type_call(s, info);
++        end_helper_type();
+     }
+ 
+     ofs = tcg_wasm_out_get_ctx(s, CTX_OFFSET(tci_tb_ptr));
+@@ -1165,11 +1206,11 @@
+      * skip this block
+      */
+     tcg_wasm_out_op_const(s, OPC_I64_CONST, cur_block_idx + 1);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, BLOCK_IDX);
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, BLOCK_IDX);
+     tcg_wasm_out_new_block(s);
+ 
+     gen_call(s, info, func_idx);
+-    tcg_wasm_out_handle_unwinding(s);
++    tcg_wasm_out_handle_unwinding(s, 3);
+ }
+ 
+ static void gen_func_type_qemu_ld(TCGContext *s, uint32_t oi)
+@@ -1262,18 +1303,18 @@
+     a_mask = (1u << aa.align) - 1;
+ 
+     /* Get the CPUTLBEntry offset */
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(addr_reg));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(addr_reg));
+     tcg_wasm_out_op_const(s, OPC_I64_CONST,
+                           TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS);
+     tcg_wasm_out_op(s, OPC_I64_SHR_U);
+ 
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(TCG_AREG0));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(TCG_AREG0));
+     offset = tcg_wasm_out_norm_ptr(s, mask_ofs);
+     tcg_wasm_out_op_ldst(s, OPC_I64_LOAD, 0, offset);
+     tcg_wasm_out_op(s, OPC_I64_AND);
+ 
+     /* Get the pointer to the target CPUTLBEntry */
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(TCG_AREG0));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(TCG_AREG0));
+     offset = tcg_wasm_out_norm_ptr(s, table_ofs);
+     tcg_wasm_out_op_ldst(s, OPC_I64_LOAD, 0, offset);
+     tcg_wasm_out_op(s, OPC_I64_ADD);
+@@ -1290,7 +1331,7 @@
+      * check that we don't cross pages using the address of the last
+      * byte of the access.
+      */
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(addr_reg));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(addr_reg));
+     if (a_mask < s_mask) {
+         tcg_wasm_out_op_const(s, OPC_I64_CONST, s_mask - a_mask);
+         tcg_wasm_out_op(s, OPC_I64_ADD);
+@@ -1308,7 +1349,7 @@
+     tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, tmp1);
+     offset = tcg_wasm_out_norm_ptr(s, add_off);
+     tcg_wasm_out_op_ldst(s, OPC_I64_LOAD, 0, offset);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(addr_reg));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(addr_reg));
+     tcg_wasm_out_op(s, OPC_I64_ADD);
+     tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, tmp2);
+     tcg_wasm_out_op_const(s, OPC_I32_CONST, 1);
+@@ -1328,43 +1369,43 @@
+         tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, base);
+         ofs = tcg_wasm_out_norm_ptr(s, 0);
+         tcg_wasm_out_op_ldst(s, OPC_I64_LOAD8_U, 0, ofs);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(r));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(r));
+         break;
+     case MO_SB:
+         tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, base);
+         ofs = tcg_wasm_out_norm_ptr(s, 0);
+         tcg_wasm_out_op_ldst(s, OPC_I64_LOAD8_S, 0, ofs);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(r));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(r));
+         break;
+     case MO_UW:
+         tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, base);
+         ofs = tcg_wasm_out_norm_ptr(s, 0);
+         tcg_wasm_out_op_ldst(s, OPC_I64_LOAD16_U, 0, ofs);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(r));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(r));
+         break;
+     case MO_SW:
+         tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, base);
+         ofs = tcg_wasm_out_norm_ptr(s, 0);
+         tcg_wasm_out_op_ldst(s, OPC_I64_LOAD16_S, 0, ofs);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(r));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(r));
+         break;
+     case MO_UL:
+         tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, base);
+         ofs = tcg_wasm_out_norm_ptr(s, 0);
+         tcg_wasm_out_op_ldst(s, OPC_I64_LOAD32_U, 0, ofs);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(r));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(r));
+         break;
+     case MO_SL:
+         tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, base);
+         ofs = tcg_wasm_out_norm_ptr(s, 0);
+         tcg_wasm_out_op_ldst(s, OPC_I64_LOAD32_S, 0, ofs);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(r));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(r));
+         break;
+     case MO_UQ:
+         tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, base);
+         ofs = tcg_wasm_out_norm_ptr(s, 0);
+         tcg_wasm_out_op_ldst(s, OPC_I64_LOAD, 0, ofs);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(r));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(r));
+         break;
+     default:
+         g_assert_not_reached();
+@@ -1379,11 +1420,15 @@
+     MemOp mop = get_memop(oi);
+     uint8_t base_var, hit_var;
+ 
++    if (!emit_wasm) {
++        return;
++    }
+     helper_idx = (intptr_t)qemu_ld_helper_ptr(oi);
+     func_idx = get_helper_idx(s, helper_idx);
+     if (func_idx < 0) {
+         func_idx = register_helper(s, helper_idx);
+         gen_func_type_qemu_ld(s, oi);
++        end_helper_type();
+     }
+ 
+     base_var = prepare_host_addr_wasm(s, &hit_var, addr_reg, oi, true);
+@@ -1399,7 +1444,7 @@
+      * skip this block
+      */
+     tcg_wasm_out_op_const(s, OPC_I64_CONST, cur_block_idx + 1);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, BLOCK_IDX);
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, BLOCK_IDX);
+     tcg_wasm_out_new_block(s);
+ 
+     tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, hit_var);
+@@ -1407,14 +1452,14 @@
+     tcg_wasm_out_op_block(s, OPC_IF, BLOCK_NORET);
+ 
+     /* call the target helper */
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(TCG_AREG0));
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(addr_reg));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(TCG_AREG0));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(addr_reg));
+     tcg_wasm_out_op_const(s, OPC_I32_CONST, oi);
+     tcg_wasm_out_op_const(s, OPC_I64_CONST, (intptr_t)s->code_ptr);
+ 
+     tcg_wasm_out_op_idx(s, OPC_CALL, func_idx);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(data_reg));
+-    tcg_wasm_out_handle_unwinding(s);
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(data_reg));
++    tcg_wasm_out_handle_unwinding(s, 4);
+ 
+     tcg_wasm_out_op(s, OPC_END);
+ }
+@@ -1444,25 +1489,25 @@
+     case MO_8:
+         tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, base);
+         ofs = tcg_wasm_out_norm_ptr(s, 0);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(lo));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(lo));
+         tcg_wasm_out_op_ldst(s, OPC_I64_STORE8, 0, ofs);
+         break;
+     case MO_16:
+         tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, base);
+         ofs = tcg_wasm_out_norm_ptr(s, 0);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(lo));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(lo));
+         tcg_wasm_out_op_ldst(s, OPC_I64_STORE16, 0, ofs);
+         break;
+     case MO_32:
+         tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, base);
+         ofs = tcg_wasm_out_norm_ptr(s, 0);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(lo));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(lo));
+         tcg_wasm_out_op_ldst(s, OPC_I64_STORE32, 0, ofs);
+         break;
+     case MO_64:
+         tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, base);
+         ofs = tcg_wasm_out_norm_ptr(s, 0);
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(lo));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(lo));
+         tcg_wasm_out_op_ldst(s, OPC_I64_STORE, 0, ofs);
+         break;
+     default:
+@@ -1478,11 +1523,15 @@
+     MemOp mop = get_memop(oi);
+     uint8_t base_var, hit_var;
+ 
++    if (!emit_wasm) {
++        return;
++    }
+     helper_idx = (intptr_t)qemu_st_helper_ptr(oi);
+     func_idx = get_helper_idx(s, helper_idx);
+     if (func_idx < 0) {
+         func_idx = register_helper(s, helper_idx);
+         gen_func_type_qemu_st(s, oi);
++        end_helper_type();
+     }
+ 
+     base_var = prepare_host_addr_wasm(s, &hit_var, addr_reg, oi, false);
+@@ -1498,7 +1547,7 @@
+      * skip this block
+      */
+     tcg_wasm_out_op_const(s, OPC_I64_CONST, cur_block_idx + 1);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, BLOCK_IDX);
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, BLOCK_IDX);
+     tcg_wasm_out_new_block(s);
+ 
+     tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, hit_var);
+@@ -1506,14 +1555,14 @@
+     tcg_wasm_out_op_block(s, OPC_IF, BLOCK_NORET);
+ 
+     /* call the target helper */
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(TCG_AREG0));
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(addr_reg));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(TCG_AREG0));
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(addr_reg));
+     switch (mop & MO_SSIZE) {
+     case MO_UQ:
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(data_reg));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(data_reg));
+         break;
+     default:
+-        tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(data_reg));
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, REG_IDX(data_reg));
+         tcg_wasm_out_op(s, OPC_I32_WRAP_I64);
+         break;
+     }
+@@ -1521,7 +1570,7 @@
+     tcg_wasm_out_op_const(s, OPC_I64_CONST, (intptr_t)s->code_ptr);
+ 
+     tcg_wasm_out_op_idx(s, OPC_CALL, func_idx);
+-    tcg_wasm_out_handle_unwinding(s);
++    tcg_wasm_out_handle_unwinding(s, 4);
+ 
+     tcg_wasm_out_op(s, OPC_END);
+ }
+@@ -2532,95 +2581,13 @@
+ {
+ }
+ 
+-static const uint8_t mod_1[] = {
+-    0x0, 0x61, 0x73, 0x6d, /* magic */
+-    0x01, 0x0, 0x0, 0x0,   /* version */
+-
+-    0x01,                         /* type section */
+-    0x80, 0x80, 0x80, 0x80, 0x00, /* placehodler for size */
+-    0x80, 0x80, 0x80, 0x80, 0x00, /* placehodler for num of types vec */
+-    0x60,                         /* 0: Type of "start" function */
+-    0x01, PTR_TYPE,               /* arg: ctx pointer */
+-    0x01, PTR_TYPE,               /* return: res */
+-    0x60,                         /* 1: Type of the asyncify helper */
+-    0x0,                          /* no argument */
+-    0x01, 0x7f,                   /* return: res (i32) */
+-};
+-
+-#define MOD_1_PH_TYPE_SECTION_SIZE_OFF 9
+-#define MOD_1_PH_TYPE_VEC_NUM_OFF 14
+-
+-static const uint8_t mod_2[] = {
+-    0x02,                                     /* import section */
+-    0x80, 0x80, 0x80, 0x80, 0x00,             /* placehodler for size */
+-    0x80, 0x80, 0x80, 0x80, 0x00,             /* placehodler for imports num */
+-    0x03, 0x65, 0x6e, 0x76,                   /* module: "env" */
+-    0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, /* name: "memory" */
+-#if defined(WASM64_MEMORY64_2)
+-    /* 32bit memory is used for Emscripten's "-sMEMORY64=2" configuration. */
+-    0x02, 0x03,                               /* shared mem */
+-    0x00, 0x80, 0x80, 0x04,                   /* min: 0, max: 65536 pages */
+-#else
+-    /*
+-     * 64bit memory is used for Emscripten's "-sMEMORY64=1" configuration.
+-     * Note: the maximum 64bit memory size of the engine implementations is
+-     * limited to 262144 pages(16GiB)
+-     * https://webassembly.github.io/memory64/js-api/#limits
+-     */
+-    0x02, 0x07,                               /* shared mem(64bit) */
+-    0x00, 0x80, 0x80, 0x10,                   /* min: 0, max: 262144 pages */
+-#endif
+-    0x06, 0x68, 0x65, 0x6c, 0x70, 0x65, 0x72, /* module: "helper" */
+-    0x01, 0x75,                               /* name: "u" */
+-    0x00, 0x01,                               /* func type 1 */
+-};
+-
+-#define MOD_2_PH_IMPORT_SECTION_SIZE_OFF 1
+-#define MOD_2_PH_IMPORT_VEC_NUM_OFF 6
+-
+-static const uint8_t mod_3[] = {
+-    0x03,       /* function section */
+-    2, 1, 0x00, /* function type 0 */
+-
+-    0x06,                         /* global section */
+-    86,                           /* section size */
+-    17,                           /* num of global vars */
+-    0x7e, 0x01, 0x42, 0x00, 0x0b, /* 0-cleared 64bit var */
+-    0x7e, 0x01, 0x42, 0x00, 0x0b, /* 0-cleared 64bit var */
+-    0x7e, 0x01, 0x42, 0x00, 0x0b, /* 0-cleared 64bit var */
+-    0x7e, 0x01, 0x42, 0x00, 0x0b, /* 0-cleared 64bit var */
+-    0x7e, 0x01, 0x42, 0x00, 0x0b, /* 0-cleared 64bit var */
+-    0x7e, 0x01, 0x42, 0x00, 0x0b, /* 0-cleared 64bit var */
+-    0x7e, 0x01, 0x42, 0x00, 0x0b, /* 0-cleared 64bit var */
+-    0x7e, 0x01, 0x42, 0x00, 0x0b, /* 0-cleared 64bit var */
+-    0x7e, 0x01, 0x42, 0x00, 0x0b, /* 0-cleared 64bit var */
+-    0x7e, 0x01, 0x42, 0x00, 0x0b, /* 0-cleared 64bit var */
+-    0x7e, 0x01, 0x42, 0x00, 0x0b, /* 0-cleared 64bit var */
+-    0x7e, 0x01, 0x42, 0x00, 0x0b, /* 0-cleared 64bit var */
+-    0x7e, 0x01, 0x42, 0x00, 0x0b, /* 0-cleared 64bit var */
+-    0x7e, 0x01, 0x42, 0x00, 0x0b, /* 0-cleared 64bit var */
+-    0x7e, 0x01, 0x42, 0x00, 0x0b, /* 0-cleared 64bit var */
+-    0x7e, 0x01, 0x42, 0x00, 0x0b, /* 0-cleared 64bit var */
+-    0x7e, 0x01, 0x42, 0x00, 0x0b, /* 0-cleared 64bit var */
+-
+-    0x07,                               /* export section */
+-    13,                                 /* size of section */
+-    1,                                  /* num of funcs */
+-    0x05, 0x73, 0x74, 0x61, 0x72, 0x74, /* "start" function */
+-    0x00, 0x80, 0x80, 0x80, 0x80, 0x00, /* placeholder for func index*/
+-
+-    0x0a,                         /* code section */
+-    0x80, 0x80, 0x80, 0x80, 0x00, /* placeholder for section size*/
+-    1,                            /* num of codes */
++/* What comes before the code of a function */
++static const uint8_t func_start[] = {
+     0x80, 0x80, 0x80, 0x80, 0x00, /* placeholder for code size */
+-    0x2, 0x1, 0x7f, 0x2, 0x7e,    /* local variables (32bit*1, 64bit*2) */
++    0x2, 0x1, 0x7f, 2 + SAVED_VARS, 0x7e, /* variables: 32bit*1, 64bit*19 */
+ };
+ 
+-#define MOD_3_PH_EXPORT_START_FUNC_IDX 102
+-#define MOD_3_PH_CODE_SECTION_SIZE_OFF 108
+-#define MOD_3_PH_CODE_SIZE_OFF 114
+-#define MOD_3_VARIABLES_SIZE 5
+-#define MOD_3_CODE_SECTION_SIZE_ADD 11
++#define FUNC_VARIABLES_SIZE 5
+ 
+ static void fill_uint32_leb128(uint8_t *b, uint32_t v)
+ {
+@@ -2665,7 +2632,7 @@
+     if (unlikely(((void *)s->code_ptr + code_size) > s->code_gen_highwater)) {
+         return -1;
+     }
+-    linked_buf_write(&sub_buf, s->code_ptr);
++    memcpy(s->code_ptr, sub_buf.data, code_size);
+     s->code_ptr += code_size;
+ 
+     QSIMPLEQ_FOREACH(e, &block_placeholder, entry) {
+@@ -2684,12 +2651,11 @@
+     intptr_t ofs;
+     struct WasmTBHeader *h;
+ 
++    emit_wasm = tcg_wasm_hot;
++    tcg_wasm_hot = false;
+     init_sub_buf();
+     init_blocks();
+     init_label_info();
+-    init_helpers();
+-    init_types_buf();
+-    init_imports_buf();
+ 
+     /* TB starts from a header */
+     h = (struct WasmTBHeader *)(s->code_ptr);
+@@ -2701,43 +2667,38 @@
+     memset(s->code_ptr, 0, size);
+     s->code_ptr += size;
+ 
+-    /* locate the instance information */
+-    h->info_ptr = (struct WasmInstanceInfo **)s->code_ptr;
+-    size = tcg_max_ctxs * sizeof(void *);
++    /* locate the compiled function */
++    h->func_ptr = (wasm_tb_func *)s->code_ptr;
++    size = tcg_max_ctxs * sizeof(wasm_tb_func);
+     memset(s->code_ptr, 0, size);
+     s->code_ptr += size;
+ 
+     /* Followed by TCI code */
+     h->tci_ptr = s->code_ptr;
+ 
+-    /* Initialize fundamental registers */
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, REG_IDX(TCG_AREG0));
+-    tcg_wasm_out_op(s, OPC_I64_EQZ);
++    /* Restore the variables if this resumes a paused block */
++    ofs = tcg_wasm_out_get_ctx(s, CTX_OFFSET(paused));
++    tcg_wasm_out_op_ldst(s, OPC_I32_LOAD, 0, ofs);
+     tcg_wasm_out_op_block(s, OPC_IF, BLOCK_NORET);
+-
++    ofs = tcg_wasm_out_get_ctx(s, CTX_OFFSET(paused));
++    tcg_wasm_out_op_const(s, OPC_I32_CONST, 0);
++    tcg_wasm_out_op_ldst(s, OPC_I32_STORE, 0, ofs);
++    for (int i = 0; i < SAVED_VARS; i++) {
++        tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, i);
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, FIRST_SAVED_LOCAL + i);
++    }
++    tcg_wasm_out_op(s, OPC_ELSE);
+     ofs = tcg_wasm_out_get_ctx(s, CTX_OFFSET(env));
+     tcg_wasm_out_op_ldst(s, OPC_I64_LOAD, 0, ofs);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(TCG_AREG0));
+-
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(TCG_AREG0));
+     ofs = tcg_wasm_out_get_ctx(s, CTX_OFFSET(stack));
+     tcg_wasm_out_op_ldst(s, OPC_I64_LOAD, 0, ofs);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, REG_IDX(TCG_REG_CALL_STACK));
+-    tcg_wasm_out_op(s, OPC_END);
+-
+-    ofs = tcg_wasm_out_get_ctx(s, CTX_OFFSET(do_init));
+-    tcg_wasm_out_op_ldst(s, OPC_I32_LOAD, 0, ofs);
+-    tcg_wasm_out_op_const(s, OPC_I32_CONST, 0);
+-    tcg_wasm_out_op(s, OPC_I32_NE);
+-    tcg_wasm_out_op_block(s, OPC_IF, BLOCK_NORET);
+-    tcg_wasm_out_op_const(s, OPC_I64_CONST, 0);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, BLOCK_IDX);
+-    ofs = tcg_wasm_out_get_ctx(s, CTX_OFFSET(do_init));
+-    tcg_wasm_out_op_const(s, OPC_I32_CONST, 0);
+-    tcg_wasm_out_op_ldst(s, OPC_I32_STORE, 0, ofs);
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_SET, REG_IDX(TCG_REG_CALL_STACK));
+     tcg_wasm_out_op(s, OPC_END);
+ 
++    tcg_wasm_out_op_block(s, OPC_BLOCK, BLOCK_NORET);
+     tcg_wasm_out_op_block(s, OPC_LOOP, BLOCK_NORET);
+-    tcg_wasm_out_op_idx(s, OPC_GLOBAL_GET, BLOCK_IDX);
++    tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, BLOCK_IDX);
+     tcg_wasm_out_op(s, OPC_I64_EQZ);
+     tcg_wasm_out_op_block(s, OPC_IF, BLOCK_NORET);
+ }
+@@ -2745,81 +2706,50 @@
+ static int tcg_out_tb_end(TCGContext *s)
+ {
+     int res;
++    intptr_t ofs;
+     struct WasmTBHeader *h = (struct WasmTBHeader *)(s->code_buf);
+ 
+     tcg_wasm_out_op(s, OPC_END); /* end if */
+     tcg_wasm_out_op(s, OPC_END); /* end loop */
+     tcg_wasm_out_op(s, OPC_UNREACHABLE);
+-    tcg_wasm_out_op(s, OPC_END); /* end func */
+-
+-    /* write wasm blob */
+-    h->wasm_ptr = s->code_ptr;
+-
+-    res = write_mod(s, mod_1, sizeof(mod_1), (FillValueU32[]) {
+-            {
+-                MOD_1_PH_TYPE_SECTION_SIZE_OFF,
+-                linked_buf_len(&types_buf) +
+-                sizeof(mod_1) - MOD_1_PH_TYPE_VEC_NUM_OFF
+-            },
+-            {
+-                MOD_1_PH_TYPE_VEC_NUM_OFF,
+-                HELPER_IDX_START + helpers_len() + 1/* start */
+-            },
+-    }, 2);
+-    if (res < 0) {
+-        return res;
++    tcg_wasm_out_op(s, OPC_END); /* end block: Asyncify pauses here */
++    for (int i = 0; i < SAVED_VARS; i++) {
++        tcg_wasm_out_op_idx(s, OPC_LOCAL_GET, FIRST_SAVED_LOCAL + i);
++        tcg_wasm_out_op_idx(s, OPC_GLOBAL_SET, i);
+     }
+-    s->code_ptr += linked_buf_write(&types_buf, s->code_ptr);
++    ofs = tcg_wasm_out_get_ctx(s, CTX_OFFSET(paused));
++    tcg_wasm_out_op_const(s, OPC_I32_CONST, 1);
++    tcg_wasm_out_op_ldst(s, OPC_I32_STORE, 0, ofs);
++    ofs = tcg_wasm_out_get_ctx(s, CTX_OFFSET(func));
++    tcg_wasm_out_op_const(s, OPC_I64_CONST, (intptr_t)h->func_ptr);
++    {
++        intptr_t from = tcg_wasm_out_norm_ptr(s, 0);
++        tcg_wasm_out_op_ldst(s, OPC_I64_LOAD, 0, from);
++    }
++    tcg_wasm_out_op_ldst(s, OPC_I64_STORE, 0, ofs);
++    tcg_wasm_out_op_const(s, OPC_I64_CONST, 0);
++    tcg_wasm_out_op(s, OPC_END); /* end func */
+ 
+-    res = write_mod(s, mod_2, sizeof(mod_2), (FillValueU32[]) {
+-            {
+-                MOD_2_PH_IMPORT_SECTION_SIZE_OFF,
+-                linked_buf_len(&imports_buf) +
+-                sizeof(mod_2) - MOD_2_PH_IMPORT_VEC_NUM_OFF
+-            },
+-            {
+-                MOD_2_PH_IMPORT_VEC_NUM_OFF,
+-                HELPER_IDX_START + helpers_len() + 1/* memory */
+-            },
+-    }, 2);
+-    if (res < 0) {
+-        return res;
++    h->wasm_ptr = NULL;
++    h->wasm_size = 0;
++    if (!emit_wasm) {
++        return 0;
+     }
+-    s->code_ptr += linked_buf_write(&imports_buf, s->code_ptr);
+ 
+-    res = write_mod(s, mod_3, sizeof(mod_3), (FillValueU32[]) {
+-            {
+-                MOD_3_PH_EXPORT_START_FUNC_IDX,
+-                HELPER_IDX_START + helpers_len()
+-            },
+-            {
+-                MOD_3_PH_CODE_SECTION_SIZE_OFF,
+-                sub_buf_len() + MOD_3_CODE_SECTION_SIZE_ADD
+-            },
+-            {
+-                MOD_3_PH_CODE_SIZE_OFF,
+-                sub_buf_len() + MOD_3_VARIABLES_SIZE
+-            },
+-    }, 3);
++    /* write the function, see compile_pending for the module around it */
++    h->wasm_ptr = s->code_ptr;
++    res = write_mod(s, func_start, sizeof(func_start), (FillValueU32[]) {
++            { 0, sub_buf_len() + FUNC_VARIABLES_SIZE },
++    }, 1);
+     if (res < 0) {
+         return res;
+     }
+-
+     res = write_mod_code(s);
+     if (res < 0) {
+         return res;
+     }
+     h->wasm_size = (intptr_t)s->code_ptr - (intptr_t)h->wasm_ptr;
+ 
+-    /* record imported helper functions */
+-    if (unlikely(((void *)s->code_ptr + helpers_len() * 4)
+-                 > s->code_gen_highwater)) {
+-        return -1;
+-    }
+-    h->import_ptr = s->code_ptr;
+-    s->code_ptr += helpers_write_to_array((intptr_t *)s->code_ptr);
+-    h->import_size = (intptr_t)s->code_ptr - (intptr_t)h->import_ptr;
+-
+     return 0;
+ }
+ 
+--- /dev/null
++++ b/tcg/wasm64-calls.c.inc
+@@ -0,0 +1,201 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Calls a helper with up to five 32 or 64 bit arguments without going through
++ * libffi, which has to call out to JavaScript. One case per signature:
++ * ((number of arguments << 5 | bit mask of 64 bit ones) * 3 + size of result).
++ */
++static bool tci_call_direct(unsigned kind, void *f, uint64_t *s)
++{
++    switch (kind) {
++    case 0: ((void (*)(void))f)(); return true;
++    case 1: s[0] = ((uint32_t (*)(void))f)(); return true;
++    case 2: s[0] = ((uint64_t (*)(void))f)(); return true;
++    case 96: ((void (*)(uint32_t))f)((uint32_t)s[0]); return true;
++    case 97: s[0] = ((uint32_t (*)(uint32_t))f)((uint32_t)s[0]); return true;
++    case 98: s[0] = ((uint64_t (*)(uint32_t))f)((uint32_t)s[0]); return true;
++    case 99: ((void (*)(uint64_t))f)((uint64_t)s[0]); return true;
++    case 100: s[0] = ((uint32_t (*)(uint64_t))f)((uint64_t)s[0]); return true;
++    case 101: s[0] = ((uint64_t (*)(uint64_t))f)((uint64_t)s[0]); return true;
++    case 192: ((void (*)(uint32_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1]); return true;
++    case 193: s[0] = ((uint32_t (*)(uint32_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1]); return true;
++    case 194: s[0] = ((uint64_t (*)(uint32_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1]); return true;
++    case 195: ((void (*)(uint64_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1]); return true;
++    case 196: s[0] = ((uint32_t (*)(uint64_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1]); return true;
++    case 197: s[0] = ((uint64_t (*)(uint64_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1]); return true;
++    case 198: ((void (*)(uint32_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1]); return true;
++    case 199: s[0] = ((uint32_t (*)(uint32_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1]); return true;
++    case 200: s[0] = ((uint64_t (*)(uint32_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1]); return true;
++    case 201: ((void (*)(uint64_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1]); return true;
++    case 202: s[0] = ((uint32_t (*)(uint64_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1]); return true;
++    case 203: s[0] = ((uint64_t (*)(uint64_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1]); return true;
++    case 288: ((void (*)(uint32_t, uint32_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint32_t)s[2]); return true;
++    case 289: s[0] = ((uint32_t (*)(uint32_t, uint32_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint32_t)s[2]); return true;
++    case 290: s[0] = ((uint64_t (*)(uint32_t, uint32_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint32_t)s[2]); return true;
++    case 291: ((void (*)(uint64_t, uint32_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint32_t)s[2]); return true;
++    case 292: s[0] = ((uint32_t (*)(uint64_t, uint32_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint32_t)s[2]); return true;
++    case 293: s[0] = ((uint64_t (*)(uint64_t, uint32_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint32_t)s[2]); return true;
++    case 294: ((void (*)(uint32_t, uint64_t, uint32_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint32_t)s[2]); return true;
++    case 295: s[0] = ((uint32_t (*)(uint32_t, uint64_t, uint32_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint32_t)s[2]); return true;
++    case 296: s[0] = ((uint64_t (*)(uint32_t, uint64_t, uint32_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint32_t)s[2]); return true;
++    case 297: ((void (*)(uint64_t, uint64_t, uint32_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint32_t)s[2]); return true;
++    case 298: s[0] = ((uint32_t (*)(uint64_t, uint64_t, uint32_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint32_t)s[2]); return true;
++    case 299: s[0] = ((uint64_t (*)(uint64_t, uint64_t, uint32_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint32_t)s[2]); return true;
++    case 300: ((void (*)(uint32_t, uint32_t, uint64_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint64_t)s[2]); return true;
++    case 301: s[0] = ((uint32_t (*)(uint32_t, uint32_t, uint64_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint64_t)s[2]); return true;
++    case 302: s[0] = ((uint64_t (*)(uint32_t, uint32_t, uint64_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint64_t)s[2]); return true;
++    case 303: ((void (*)(uint64_t, uint32_t, uint64_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint64_t)s[2]); return true;
++    case 304: s[0] = ((uint32_t (*)(uint64_t, uint32_t, uint64_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint64_t)s[2]); return true;
++    case 305: s[0] = ((uint64_t (*)(uint64_t, uint32_t, uint64_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint64_t)s[2]); return true;
++    case 306: ((void (*)(uint32_t, uint64_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint64_t)s[2]); return true;
++    case 307: s[0] = ((uint32_t (*)(uint32_t, uint64_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint64_t)s[2]); return true;
++    case 308: s[0] = ((uint64_t (*)(uint32_t, uint64_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint64_t)s[2]); return true;
++    case 309: ((void (*)(uint64_t, uint64_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint64_t)s[2]); return true;
++    case 310: s[0] = ((uint32_t (*)(uint64_t, uint64_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint64_t)s[2]); return true;
++    case 311: s[0] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint64_t)s[2]); return true;
++    case 384: ((void (*)(uint32_t, uint32_t, uint32_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint32_t)s[3]); return true;
++    case 385: s[0] = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint32_t)s[3]); return true;
++    case 386: s[0] = ((uint64_t (*)(uint32_t, uint32_t, uint32_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint32_t)s[3]); return true;
++    case 387: ((void (*)(uint64_t, uint32_t, uint32_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint32_t)s[3]); return true;
++    case 388: s[0] = ((uint32_t (*)(uint64_t, uint32_t, uint32_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint32_t)s[3]); return true;
++    case 389: s[0] = ((uint64_t (*)(uint64_t, uint32_t, uint32_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint32_t)s[3]); return true;
++    case 390: ((void (*)(uint32_t, uint64_t, uint32_t, uint32_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint32_t)s[3]); return true;
++    case 391: s[0] = ((uint32_t (*)(uint32_t, uint64_t, uint32_t, uint32_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint32_t)s[3]); return true;
++    case 392: s[0] = ((uint64_t (*)(uint32_t, uint64_t, uint32_t, uint32_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint32_t)s[3]); return true;
++    case 393: ((void (*)(uint64_t, uint64_t, uint32_t, uint32_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint32_t)s[3]); return true;
++    case 394: s[0] = ((uint32_t (*)(uint64_t, uint64_t, uint32_t, uint32_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint32_t)s[3]); return true;
++    case 395: s[0] = ((uint64_t (*)(uint64_t, uint64_t, uint32_t, uint32_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint32_t)s[3]); return true;
++    case 396: ((void (*)(uint32_t, uint32_t, uint64_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint32_t)s[3]); return true;
++    case 397: s[0] = ((uint32_t (*)(uint32_t, uint32_t, uint64_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint32_t)s[3]); return true;
++    case 398: s[0] = ((uint64_t (*)(uint32_t, uint32_t, uint64_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint32_t)s[3]); return true;
++    case 399: ((void (*)(uint64_t, uint32_t, uint64_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint32_t)s[3]); return true;
++    case 400: s[0] = ((uint32_t (*)(uint64_t, uint32_t, uint64_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint32_t)s[3]); return true;
++    case 401: s[0] = ((uint64_t (*)(uint64_t, uint32_t, uint64_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint32_t)s[3]); return true;
++    case 402: ((void (*)(uint32_t, uint64_t, uint64_t, uint32_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint32_t)s[3]); return true;
++    case 403: s[0] = ((uint32_t (*)(uint32_t, uint64_t, uint64_t, uint32_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint32_t)s[3]); return true;
++    case 404: s[0] = ((uint64_t (*)(uint32_t, uint64_t, uint64_t, uint32_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint32_t)s[3]); return true;
++    case 405: ((void (*)(uint64_t, uint64_t, uint64_t, uint32_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint32_t)s[3]); return true;
++    case 406: s[0] = ((uint32_t (*)(uint64_t, uint64_t, uint64_t, uint32_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint32_t)s[3]); return true;
++    case 407: s[0] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint32_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint32_t)s[3]); return true;
++    case 408: ((void (*)(uint32_t, uint32_t, uint32_t, uint64_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint64_t)s[3]); return true;
++    case 409: s[0] = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint64_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint64_t)s[3]); return true;
++    case 410: s[0] = ((uint64_t (*)(uint32_t, uint32_t, uint32_t, uint64_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint64_t)s[3]); return true;
++    case 411: ((void (*)(uint64_t, uint32_t, uint32_t, uint64_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint64_t)s[3]); return true;
++    case 412: s[0] = ((uint32_t (*)(uint64_t, uint32_t, uint32_t, uint64_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint64_t)s[3]); return true;
++    case 413: s[0] = ((uint64_t (*)(uint64_t, uint32_t, uint32_t, uint64_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint64_t)s[3]); return true;
++    case 414: ((void (*)(uint32_t, uint64_t, uint32_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint64_t)s[3]); return true;
++    case 415: s[0] = ((uint32_t (*)(uint32_t, uint64_t, uint32_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint64_t)s[3]); return true;
++    case 416: s[0] = ((uint64_t (*)(uint32_t, uint64_t, uint32_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint64_t)s[3]); return true;
++    case 417: ((void (*)(uint64_t, uint64_t, uint32_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint64_t)s[3]); return true;
++    case 418: s[0] = ((uint32_t (*)(uint64_t, uint64_t, uint32_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint64_t)s[3]); return true;
++    case 419: s[0] = ((uint64_t (*)(uint64_t, uint64_t, uint32_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint64_t)s[3]); return true;
++    case 420: ((void (*)(uint32_t, uint32_t, uint64_t, uint64_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint64_t)s[3]); return true;
++    case 421: s[0] = ((uint32_t (*)(uint32_t, uint32_t, uint64_t, uint64_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint64_t)s[3]); return true;
++    case 422: s[0] = ((uint64_t (*)(uint32_t, uint32_t, uint64_t, uint64_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint64_t)s[3]); return true;
++    case 423: ((void (*)(uint64_t, uint32_t, uint64_t, uint64_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint64_t)s[3]); return true;
++    case 424: s[0] = ((uint32_t (*)(uint64_t, uint32_t, uint64_t, uint64_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint64_t)s[3]); return true;
++    case 425: s[0] = ((uint64_t (*)(uint64_t, uint32_t, uint64_t, uint64_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint64_t)s[3]); return true;
++    case 426: ((void (*)(uint32_t, uint64_t, uint64_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint64_t)s[3]); return true;
++    case 427: s[0] = ((uint32_t (*)(uint32_t, uint64_t, uint64_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint64_t)s[3]); return true;
++    case 428: s[0] = ((uint64_t (*)(uint32_t, uint64_t, uint64_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint64_t)s[3]); return true;
++    case 429: ((void (*)(uint64_t, uint64_t, uint64_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint64_t)s[3]); return true;
++    case 430: s[0] = ((uint32_t (*)(uint64_t, uint64_t, uint64_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint64_t)s[3]); return true;
++    case 431: s[0] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint64_t)s[3]); return true;
++    case 480: ((void (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 481: s[0] = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 482: s[0] = ((uint64_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 483: ((void (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 484: s[0] = ((uint32_t (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 485: s[0] = ((uint64_t (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 486: ((void (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint32_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 487: s[0] = ((uint32_t (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint32_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 488: s[0] = ((uint64_t (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint32_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 489: ((void (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 490: s[0] = ((uint32_t (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 491: s[0] = ((uint64_t (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 492: ((void (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 493: s[0] = ((uint32_t (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 494: s[0] = ((uint64_t (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 495: ((void (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 496: s[0] = ((uint32_t (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 497: s[0] = ((uint64_t (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 498: ((void (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 499: s[0] = ((uint32_t (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 500: s[0] = ((uint64_t (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 501: ((void (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint32_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 502: s[0] = ((uint32_t (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint32_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 503: s[0] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint32_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint32_t)s[4]); return true;
++    case 504: ((void (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 505: s[0] = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 506: s[0] = ((uint64_t (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 507: ((void (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 508: s[0] = ((uint32_t (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 509: s[0] = ((uint64_t (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 510: ((void (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint32_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 511: s[0] = ((uint32_t (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint32_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 512: s[0] = ((uint64_t (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint32_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 513: ((void (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint32_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 514: s[0] = ((uint32_t (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint32_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 515: s[0] = ((uint64_t (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint32_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 516: ((void (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 517: s[0] = ((uint32_t (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 518: s[0] = ((uint64_t (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint32_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 519: ((void (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 520: s[0] = ((uint32_t (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 521: s[0] = ((uint64_t (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint32_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 522: ((void (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint32_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 523: s[0] = ((uint32_t (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint32_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 524: s[0] = ((uint64_t (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint32_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 525: ((void (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 526: s[0] = ((uint32_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 527: s[0] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint32_t)s[4]); return true;
++    case 528: ((void (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint64_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 529: s[0] = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint64_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 530: s[0] = ((uint64_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint64_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 531: ((void (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint64_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 532: s[0] = ((uint32_t (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint64_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 533: s[0] = ((uint64_t (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint64_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 534: ((void (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 535: s[0] = ((uint32_t (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 536: s[0] = ((uint64_t (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 537: ((void (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 538: s[0] = ((uint32_t (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 539: s[0] = ((uint64_t (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 540: ((void (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint64_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 541: s[0] = ((uint32_t (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint64_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 542: s[0] = ((uint64_t (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint64_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 543: ((void (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint64_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 544: s[0] = ((uint32_t (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint64_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 545: s[0] = ((uint64_t (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint64_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 546: ((void (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 547: s[0] = ((uint32_t (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 548: s[0] = ((uint64_t (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 549: ((void (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 550: s[0] = ((uint32_t (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 551: s[0] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint32_t)s[3], (uint64_t)s[4]); return true;
++    case 552: ((void (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint64_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 553: s[0] = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint64_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 554: s[0] = ((uint64_t (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint64_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 555: ((void (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint64_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 556: s[0] = ((uint32_t (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint64_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 557: s[0] = ((uint64_t (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint64_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 558: ((void (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 559: s[0] = ((uint32_t (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 560: s[0] = ((uint64_t (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 561: ((void (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 562: s[0] = ((uint32_t (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 563: s[0] = ((uint64_t (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint32_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 564: ((void (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint64_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 565: s[0] = ((uint32_t (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint64_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 566: s[0] = ((uint64_t (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint64_t))f)((uint32_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 567: ((void (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint64_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 568: s[0] = ((uint32_t (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint64_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 569: s[0] = ((uint64_t (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint64_t))f)((uint64_t)s[0], (uint32_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 570: ((void (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 571: s[0] = ((uint32_t (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 572: s[0] = ((uint64_t (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))f)((uint32_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 573: ((void (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 574: s[0] = ((uint32_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    case 575: s[0] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))f)((uint64_t)s[0], (uint64_t)s[1], (uint64_t)s[2], (uint64_t)s[3], (uint64_t)s[4]); return true;
++    default: return false;
++    }
++}

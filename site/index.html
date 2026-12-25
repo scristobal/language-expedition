@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Language Expedition: try a programming language without installing it</title>
+  <meta name="description" content="Pick one of 31 programming languages, change the program and run it. It all happens inside this tab.">
+  <meta name="color-scheme" content="light dark">
+  <link rel="icon" href="icon.svg">
+  <link rel="preload" href="fonts/text.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/code.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <p class="mark"><a href="#/python">Language Expedition</a></p>
+    <div>
+      <h1>Try a programming language without installing it</h1>
+      <p>Pick one, change the program and press Run.</p>
+    </div>
+  </header>
+
+  <nav id="languages" aria-label="Languages"></nav>
+
+  <main>
+    <label class="pick">Language <select id="pick"></select></label>
+    <div class="about">
+      <h2 id="name"></h2>
+      <p id="about"></p>
+    </div>
+    <div id="examples" role="group" aria-label="Example programs"></div>
+
+    <div class="bench">
+      <section class="editor" aria-label="Program">
+        <div class="scroll">
+          <pre id="lines" aria-hidden="true"></pre>
+          <div class="code">
+            <pre id="paint" aria-hidden="true"></pre>
+            <textarea id="code" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off" aria-describedby="keys"></textarea>
+          </div>
+        </div>
+      </section>
+      <section class="output" aria-label="Output">
+        <p id="state"></p>
+        <pre id="prints" tabindex="0" role="region"></pre>
+      </section>
+    </div>
+
+    <div class="actions">
+      <button type="button" id="run" class="run">Run</button>
+      <button type="button" id="reset">Start over</button>
+      <button type="button" id="share">Copy link</button>
+      <p id="cost"></p>
+    </div>
+
+    <p id="idea"><span></span> <button type="button">Change it and run</button></p>
+    <p id="learn">To learn more: <a></a></p>
+    <p id="status" class="hidden" role="status"></p>
+    <p id="keys" class="hidden">Tab indents. Press Escape first to leave the editor with Tab. Control and Enter runs the program.</p>
+
+    <section class="how">
+      <h2>How it works</h2>
+      <div>
+        <h3>It runs on your computer</h3>
+        <p>Each language lives on a small Linux computer inside this tab. Your browser downloads it when you first press Run. A dot in the list shows what is loaded.</p>
+      </div>
+      <div>
+        <h3>Your programs stay yours</h3>
+        <p>What you write isn't sent anywhere, and this browser remembers it for next time. Copy link puts the program into the link itself, so whoever has the link can open it.</p>
+      </div>
+      <div>
+        <h3>What it can't do</h3>
+        <p>A program is one file. It gets no input and no network, and it's stopped after two minutes. JavaScript runs without a web page, so there is no <code>document</code>.</p>
+      </div>
+    </section>
+    <footer>
+      <p>The computers are <a href="https://github.com/copy/v86">v86</a> and <a href="https://www.qemu.org">QEMU</a>, with <a href="https://github.com/ktock/qemu-wasm">Kohei Tokunaga's WebAssembly work</a>. The typeface is <a href="https://www.brailleinstitute.org/freefont/">Atkinson Hyperlegible</a>, drawn so that similar letters look different.</p>
+    </footer>
+  </main>
+
+  <noscript><p>This page needs JavaScript.</p></noscript>
+  <script src="languages.js"></script>
+  <script src="machine.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

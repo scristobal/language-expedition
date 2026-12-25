@@ -1,0 +1,47 @@
+#!/bin/sh
+# The only program the machine starts. It reads one request per line:
+#   load <tool>                 start the tool's warm version, if it has one
+#   wake                        answer AWAKE, to know that the machine runs
+#   <tool> <file> <base64>      compile a file, answer DONE <exit code> <base64 of the messages>
+#   go:<tool> <file> <base64>   run a file: RUN when it starts, OUT <base64> for what it
+#                               prints, and DONE <exit code> <why> at the end. If there's
+#                               nothing to run, only DONE 1 build <base64 of the messages>
+#   stop                        stop the program that is running. relay hears this one
+export PATH=/bin HOME=/tmp LANG=C.UTF-8 LC_ALL=C.UTF-8 NO_COLOR=1 TERM=dumb
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t tmpfs tmp /tmp
+ln -s /proc/self/fd /dev/fd
+# Compilers reserve far more memory than they use.
+echo 1 > /proc/sys/vm/overcommit_memory
+stty -F /dev/ttyS0 raw -echo
+exec < /dev/ttyS0 > /dev/ttyS0 2>&1
+mkdir /tmp/job; cd /tmp/job
+echo READY
+while read -r tool file code; do
+  case "$tool" in
+    wake) echo AWAKE; continue ;;
+    load)
+      if [ -e "/tools/$file/start" ]; then
+        mkfifo /tmp/ask /tmp/answer
+        "/tools/$file/start" < /tmp/ask > /tmp/answer 2> /tmp/start.log &
+        exec 3> /tmp/ask 4< /tmp/answer
+      fi
+      echo LOADED; continue ;;
+    stop) continue ;; # it had just ended
+    go:*)
+      run=/tools/${tool#go:}/run
+      echo "$code" | base64 -d > /tmp/new
+      # After a check, what the compiler made for this same program is still here.
+      cmp -s /tmp/new "$file" || { find . -mindepth 1 -delete; cp /tmp/new "$file"; }
+      if "$run" build "$file" > /tmp/log 2>&1; then
+        echo RUN
+        relay "$run" go "$file"
+      else
+        echo "DONE 1 build $(head -c 60000 /tmp/log | base64 | tr -d '\n')"
+      fi
+      continue ;;
+  esac
+  find . -mindepth 1 -delete
+  echo "$code" | base64 -d > "$file"
+  "/tools/$tool/check" "$file" > /tmp/log 2>&1
+  echo "DONE $? $(head -c 60000 /tmp/log | base64 | tr -d '\n')"
+done
