@@ -1,5 +1,5 @@
-// Boots a machine in wasm, runs the page's programs in it the way the page does,
-// checks the results, and saves the machine with its compilers still warm in memory.
+// Boots a machine in wasm, checks and runs the page's programs in it the way the
+// page does, compares the results, and saves the machine with its compilers still warm in memory.
 // usage: node snapshot.mjs <config.json> <out-file>
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -57,6 +57,11 @@ console.log(`booted in ${seconds(t)} s`);
 for (const { tool, file, code } of c.warm) {
   const [exit, why, says] = await ask("go:" + tool, file, code);
   if (exit !== "0") { wrong++; console.log(`${file}: WRONG, ${exit} ${why}\n${text(says)}${Buffer.concat(prints)}`); }
+}
+// The page only checks a program if it has no main function.
+for (const l of c.languages) {
+  const { name, code } = l.cases.at(-1), [exit, says] = await ask(l.tool, l.file, code);
+  if (exit !== "0") { wrong++; console.log(`${l.tool} ${name}: WRONG, the check should accept it\n${text(says)}`); }
 }
 // Twice, so that everything they read is in memory.
 for (const _ of [1, 2]) for (const l of c.languages) for (const p of l.cases) {

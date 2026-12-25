@@ -1,9 +1,9 @@
 """snapshot.py <config.json> <file>: saves a machine that has one compiler ready.
 
 Boots the disk in the normal QEMU, without help from the processor so that it is
-the same computer as the one in the page. Runs the page's programs in it the way
-the page does, stops if one doesn't end or print as it should, and saves the
-memory with the compiler still warm in it.
+the same computer as the one in the page. Checks and runs the page's programs in
+it the way the page does, stops if one doesn't end or print as it should, and
+saves the memory with the compiler still warm in it.
 """
 import base64, json, os, re, socket, subprocess, sys, threading, time
 
@@ -43,6 +43,10 @@ def ask(request, word, seconds):
     sys.exit(f"{tool}: the machine stopped")
 
 
+def encode(code):
+    return base64.b64encode((code.rstrip() + "\n").encode()).decode()
+
+
 def text(encoded):
     return base64.b64decode(encoded)
 
@@ -53,7 +57,7 @@ def tidy(output):
 
 def run(program):
     """How it ends, and what the page would show. See run() in site/app.js."""
-    code = base64.b64encode((program["code"].rstrip() + "\n").encode()).decode()
+    code = encode(program["code"])
     if c["check"]:
         _, exit_code, *says = ask(f"{tool} {c['file']} {code}", "DONE", 400).split(" ")
         if exit_code != "0":
@@ -77,6 +81,11 @@ def right(end, printed, program):
 
 ask(None, "READY", 120)
 ask(f"load {tool}", "LOADED", 60)
+# The page only checks a program if it has no main function.
+_, exit_code, *says = ask(f"{tool} {c['file']} {encode(c['cases'][-1]['code'])}", "DONE", 400).split(" ")
+if exit_code != "0":
+    machine.kill()
+    sys.exit(f"WRONG, the check should accept {c['cases'][-1]['name']}\n{tidy(text(''.join(says)))}")
 ran = 0
 # At least twice, and often enough for a compiler that gets faster as it runs.
 while ran < max(12, 2 * len(c["cases"])):

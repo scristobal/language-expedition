@@ -221,7 +221,11 @@ lib.mapAttrs tool {
   };
   swiftc = {
     inputs = [ pkgs.swift ];
-    script = ''swiftc -module-cache-path "$PWD/cache" -parse-as-library -emit-sil -o /dev/null "$file"'';
+    # Without @main, a program is the statements at the top level.
+    script = ''
+      library=(); if ${pkgs.gnugrep}/bin/grep -q '@main' "$file"; then library=(-parse-as-library); fi
+      swiftc -module-cache-path "$PWD/cache" "''${library[@]}" -emit-sil -o /dev/null "$file"
+    '';
   };
   lean = { inputs = [ pkgs.lean4 ]; script = ''lean "$file"''; };
   idris2 = { inputs = [ pkgs.idris2 ]; script = ''idris2 --no-color --check "$file"''; noise = "^[0-9]+.[0-9]+: Building"; };
