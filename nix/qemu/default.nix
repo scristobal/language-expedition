@@ -17,6 +17,9 @@ let
     "helper_lookup_tb_ptr" "get_page_addr_code*" "x86_get_tb_cpu_state" "mmu_translate" "x86_cpu_tlb_fill" "tlb_*" "probe_access*"
     "g_hash_table_*" "g_tree_*" "g_malloc*" "g_free" "g_realloc"
   ];
+  # Emscripten gives a thread 64 KB, and nothing notices when QEMU needs more. That
+  # made about half of all cold boots crash.
+  stack = "2MB";
   devices = pkgs.writeText "browser.mak" ''
     CONFIG_MICROVM=y
     CONFIG_VIRTIO_BLK=y
@@ -36,8 +39,8 @@ pkgs.stdenvNoCC.mkDerivation {
     cp -r ${pkgs.dtc.src} subprojects/dtc; chmod -R u+w subprojects/dtc; sed -i "/subdir('tests')/d" subprojects/dtc/meson.build
     patchShebangs scripts python target tcg subprojects/keycodemapdb
     cp ${devices} configs/devices/x86_64-softmmu/browser.mak
-    sed -i "s/-sTOTAL_MEMORY=2GB/-sTOTAL_MEMORY=3GB/g; s/'-sASYNCIFY=1'/'-sASYNCIFY=1','-sASYNCIFY_REMOVE=${lib.concatStringsSep "" (lib.intersperse "," neverPause)}'/g" configs/meson/emscripten.txt
-    grep -q ASYNCIFY_REMOVE configs/meson/emscripten.txt
+    sed -i "s/-sTOTAL_MEMORY=2GB/-sTOTAL_MEMORY=3GB/g; s/'-sASYNCIFY=1'/'-sASYNCIFY=1','-sSTACK_SIZE=${stack}','-sASYNCIFY_REMOVE=${lib.concatStringsSep "" (lib.intersperse "," neverPause)}'/g" configs/meson/emscripten.txt
+    grep -q 'STACK_SIZE=${stack}.*ASYNCIFY_REMOVE' configs/meson/emscripten.txt
   '';
   dontUpdateAutotoolsGnuConfigScripts = true;
   dontUseMesonConfigure = true;
