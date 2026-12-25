@@ -21,7 +21,7 @@ These directives take precedence over other project guidance. Keep procedures in
 3. **Real compilers.** Each language runs its own tools, even if that means a bigger download and a longer wait. This rules out lighter imitations.
 4. **Everything shown was really run.** Outputs, errors and waiting times are measured. This rules out examples written by hand.
 5. **The program and its output come first.** The page stays calm around them. This rules out mascots, stories and decoration.
-6. **The same small programs in every language.** That's what makes them easy to compare. This rules out showpieces that only one language has.
+6. **Languages are easy to compare.** Each one starts with the same two small programs, and a third shows what's special about it. Add-ons only need the third. This rules out a language that has only its own showpiece.
 
 ### Non-goals
 
